@@ -13,7 +13,8 @@
 //!   [`SecretKeySealer`], under `RUSTANGO_SECRET_KEY`).
 //! - [`Store`]: [`SqlStore`] (any rustango backend), [`MemoryStore`], or your own.
 //!
-//! [`testing`] has a two-tenant harness for an app's own tests.
+//! The `testing` feature adds `testing`, a two-tenant harness for an app's
+//! own tests. Enable it in `[dev-dependencies]` only.
 //!
 //! ```ignore
 //! let provider = Provider::builder(
@@ -43,6 +44,7 @@ pub mod settings;
 pub mod sql;
 pub mod store;
 pub mod tenancy;
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod types;
 

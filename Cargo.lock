@@ -1739,6 +1739,7 @@ dependencies = [
  "ring",
  "rsa",
  "rustango",
+ "rustango-oidc-provider",
  "serde",
  "serde_json",
  "sha2 0.10.9",

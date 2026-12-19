@@ -15,7 +15,7 @@ repository = "https://github.com/ujeenet/rustango-oidc-provider"
 
 [package.metadata.docs.rs]
 # rustango needs one database backend to build.
-features = ["mysql"]
+features = ["mysql", "testing"]
 
 [features]
 default = []
@@ -23,6 +23,9 @@ default = []
 postgres = ["rustango/postgres"]
 mysql = ["rustango/mysql"]
 sqlite = ["rustango/sqlite"]
+# Test helpers for apps (`testing` module). Never in production: they
+# trust a test header for the signed-in user.
+testing = []
 
 [dependencies]
 rustango = { version = "0.97.0", default-features = false, features = ["tenancy", "admin", "jwt-asym", "casts", "csrf"] }
@@ -43,6 +46,8 @@ url = "2"
 tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
+# The crate's own tests use its `testing` helpers.
+rustango-oidc-provider = { path = ".", features = ["testing"] }
 rustango = { version = "0.97.0", default-features = false, features = ["sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
