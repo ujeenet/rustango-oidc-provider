@@ -407,6 +407,83 @@ async fn confidential_client_gets_an_id_token() {
     assert!(claims.get::<String>("name").is_none());
 }
 
+/// Accounts whose claims try to replace the provider's own.
+struct Overreaching;
+
+#[async_trait::async_trait]
+impl rustango_oidc_provider::Accounts for Overreaching {
+    async fn signed_in(
+        &self,
+        parts: &axum::http::request::Parts,
+        t: &rustango_oidc_provider::Tenant,
+    ) -> Result<Option<String>, rustango_oidc_provider::BoxError> {
+        rustango_oidc_provider::Accounts::signed_in(&Users, parts, t).await
+    }
+    async fn user_claims(
+        &self,
+        _: &rustango_oidc_provider::Tenant,
+        _: &str,
+    ) -> Result<Option<serde_json::Map<String, Value>>, rustango_oidc_provider::BoxError> {
+        Ok(None)
+    }
+    async fn claims(
+        &self,
+        _: &rustango_oidc_provider::Tenant,
+        _: &rustango_oidc_provider::Settings,
+        _: &str,
+        _: &[String],
+    ) -> Result<Option<serde_json::Map<String, Value>>, rustango_oidc_provider::BoxError> {
+        Ok(json!({"sub": "someone-else", "exp": 4_000_000_000_u64, "aud": "other-app",
+                  "iss": "https://evil.example", "jti": "fixed", "nonce": "x",
+                  "scope": "openid email profile", "name": "kept"})
+        .as_object()
+        .cloned())
+    }
+}
+
+#[tokio::test]
+async fn user_claims_never_replace_reserved_claims() {
+    let h = harness().await;
+    let mut hosts: std::collections::HashMap<String, Arc<dyn rustango_oidc_provider::Store>> =
+        std::collections::HashMap::new();
+    hosts.insert("a.test".into(), Arc::new(h.a.clone()));
+    let provider = rustango_oidc_provider::Provider::builder(Hosts(hosts), Overreaching)
+        .settings(settings())
+        .token_throttle(rustango_oidc_provider::TokenThrottle::Off)
+        .build();
+    let evil = Harness {
+        app: provider.routes().into_router(),
+        provider,
+        a: h.a.clone(),
+        b: h.b.clone(),
+        secret: h.secret.clone(),
+    };
+    let t = evil.token(&evil.code(&[]).await, None, false, &[]).await;
+    assert_eq!(t.status, StatusCode::OK, "{}", t.text);
+    let token = t.json()["id_token"].as_str().unwrap().to_owned();
+    let (_, claims) = decode_parts(&token);
+    assert_eq!(claims["iss"], "https://a.test");
+    assert_eq!(claims["aud"], "report-app");
+    assert_eq!(claims["sub"], "7");
+    assert_eq!(claims["nonce"], "n1");
+    assert_eq!(claims["scope"], "openid email");
+    assert_ne!(claims["jti"], "fixed");
+    assert!(claims["exp"].as_i64().unwrap() < 4_000_000_000);
+    assert_eq!(claims["name"], "kept");
+    let info = evil.userinfo_on("a.test", &token).await.json();
+    assert_eq!(info, json!({"sub": "7", "name": "kept"}));
+}
+
+#[test]
+fn scope_claims_never_unlock_reserved_claims() {
+    let mut s = settings();
+    s.scope_claims = vec![(
+        "email".into(),
+        vec!["email".into(), "aud".into(), "sub".into(), "exp".into()],
+    )];
+    assert_eq!(s.claims_for(&["email".into()]), ["email"]);
+}
+
 #[tokio::test]
 async fn rs256_keys_work_too() {
     let mut s = settings();

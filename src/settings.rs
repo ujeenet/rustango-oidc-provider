@@ -4,6 +4,29 @@ use std::time::Duration;
 
 use crate::keys::{Algorithm, KeyPolicy};
 
+/// Claims the provider sets itself. A user's claims never replace them,
+/// and [`Settings::scope_claims`] can't unlock them.
+pub const RESERVED_CLAIMS: [&str; 12] = [
+    "iss",
+    "aud",
+    "exp",
+    "iat",
+    "nbf",
+    "jti",
+    "scope",
+    "sub",
+    "nonce",
+    "azp",
+    "auth_time",
+    "at_hash",
+];
+
+/// Whether the provider sets this claim itself.
+#[must_use]
+pub fn is_reserved_claim(name: &str) -> bool {
+    RESERVED_CLAIMS.contains(&name)
+}
+
 /// The standard OpenID Connect scopes and the claims each one unlocks
 /// (OpenID Connect Core 1.0, section 5.4).
 #[must_use]
@@ -52,6 +75,7 @@ pub struct Settings {
     /// Scopes clients may be allowed. `openid` is always required.
     pub scopes: Vec<String>,
     /// Which claims each scope unlocks. A scope missing here unlocks none.
+    /// Reserved claims ([`RESERVED_CLAIMS`]) listed here are ignored.
     pub scope_claims: Vec<(String, Vec<String>)>,
     /// How long a code may wait to be exchanged.
     pub code_lifetime: Duration,
@@ -95,13 +119,14 @@ impl Settings {
         }
     }
 
-    /// The claims `scopes` unlock.
+    /// The claims `scopes` unlock, never a reserved one.
     #[must_use]
     pub fn claims_for(&self, scopes: &[String]) -> Vec<String> {
         self.scope_claims
             .iter()
             .filter(|(scope, _)| scopes.contains(scope))
             .flat_map(|(_, claims)| claims.iter().cloned())
+            .filter(|c| !is_reserved_claim(c))
             .collect()
     }
 

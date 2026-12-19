@@ -727,6 +727,12 @@ async fn issue_tokens(p: &Provider, tenant: &Tenant, r: &TokenRequest) -> Result
     let lifetime = s.token_lifetime.as_secs();
     let token_id = new_token_id();
     let mut claims = Claims::empty();
+    // The user's claims first, so the provider's own always win.
+    for (k, v) in user {
+        if !crate::settings::is_reserved_claim(&k) {
+            claims.set(k, v);
+        }
+    }
     claims.set("iss", &tenant.issuer);
     claims.set("aud", &redeemed.client.client_id);
     claims.set("iat", now.timestamp());
@@ -737,9 +743,6 @@ async fn issue_tokens(p: &Provider, tenant: &Tenant, r: &TokenRequest) -> Result
     claims.set("jti", &token_id);
     // Kept so /userinfo shows no more than the token allowed.
     claims.set("scope", redeemed.scopes.join(" "));
-    for (k, v) in user {
-        claims.set(k, v);
-    }
     claims.set("sub", &redeemed.subject);
     if let Some(nonce) = redeemed.nonce.as_deref().filter(|n| !n.is_empty()) {
         claims.set("nonce", nonce);
@@ -855,7 +858,11 @@ async fn userinfo_claims(
         .map(str::to_owned)
         .collect();
     match p.0.accounts.claims(tenant, s, &sub, &scopes).await? {
-        Some(c) => Ok(Ok(c)),
+        Some(mut c) => {
+            c.retain(|k, _| !crate::settings::is_reserved_claim(k));
+            c.insert("sub".into(), Value::String(sub));
+            Ok(Ok(c))
+        }
         None => Ok(Err("The token's user no longer exists")),
     }
 }
