@@ -906,6 +906,71 @@ async fn failed_token_calls_are_throttled() {
     );
 }
 
+fn token_from(ip: [u8; 4], fields: &[(&str, &str)]) -> axum::http::Request<axum::body::Body> {
+    let mut r = axum::http::Request::post("/auth/oidc/token")
+        .header("host", "a.test")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(axum::body::Body::from(form(fields)))
+        .unwrap();
+    r.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            ip, 4000,
+        ))));
+    r
+}
+
+#[tokio::test]
+async fn strangers_cannot_lock_out_a_client() {
+    use rustango::auth::login_throttle::{LoginLimits, LoginThrottle};
+    let limits = LoginLimits::default().with_global_limit(3);
+    let h = harness_with(
+        settings(),
+        rustango_oidc_provider::TokenThrottle::Own(LoginThrottle::new(limits)),
+    )
+    .await;
+    let code = h.code(&[]).await;
+    // Wrong secrets and unknown clients, from many addresses and from one.
+    for i in 0..12u8 {
+        for (ip, id) in [([10, 0, 0, i], "nope"), ([10, 0, 1, 1], "report-app")] {
+            let fields = [
+                ("grant_type", "authorization_code"),
+                ("code", "x"),
+                ("redirect_uri", REDIRECT),
+                ("client_id", id),
+                ("client_secret", "bad"),
+            ];
+            h.send(token_from(ip, &fields)).await;
+        }
+    }
+    let fields = [
+        ("grant_type", "authorization_code"),
+        ("code", "x"),
+        ("redirect_uri", REDIRECT),
+        ("client_id", "report-app"),
+        ("client_secret", "bad"),
+    ];
+    // The address that kept failing is throttled...
+    let r = h.send(token_from([10, 0, 1, 1], &fields)).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    // ...the client itself is not, from that address or any other.
+    for ip in [[10, 0, 1, 1], [192, 168, 1, 1]] {
+        let code = if ip[0] == 10 {
+            h.code(&[]).await
+        } else {
+            code.clone()
+        };
+        let good = [
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", REDIRECT),
+            ("client_id", "report-app"),
+            ("client_secret", h.secret.as_str()),
+        ];
+        let r = h.send(token_from(ip, &good)).await;
+        assert_eq!(r.status, StatusCode::OK, "{ip:?} {}", r.text);
+    }
+}
+
 // Userinfo
 
 #[tokio::test]

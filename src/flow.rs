@@ -307,7 +307,10 @@ pub(crate) fn chrono_of(d: std::time::Duration) -> chrono::Duration {
 }
 
 /// The active client, if its secret is right (or absent, for a public one).
-async fn authenticate(
+///
+/// # Errors
+/// `invalid_client`, the same for an unknown client and a wrong secret.
+pub async fn authenticate(
     store: &dyn Store,
     client_id: Option<&str>,
     secret: Option<&str>,
@@ -372,14 +375,35 @@ pub async fn redeem_code(
     params: &TokenParams,
     client_secret: Option<&str>,
 ) -> Result<Redeemed, Failure> {
-    if params.grant_type != GRANT_AUTHORIZATION_CODE {
-        return Err(OidcError::new(
+    check_grant_type(params)?;
+    let client = authenticate(store, params.client_id.as_deref(), client_secret).await?;
+    redeem_for(store, client, params).await
+}
+
+/// Refuse any grant type but `authorization_code`.
+///
+/// # Errors
+/// `unsupported_grant_type`.
+pub fn check_grant_type(params: &TokenParams) -> Result<(), OidcError> {
+    if params.grant_type == GRANT_AUTHORIZATION_CODE {
+        Ok(())
+    } else {
+        Err(OidcError::new(
             ErrorCode::UnsupportedGrantType,
             "Only authorization_code is supported",
-        )
-        .into());
+        ))
     }
-    let client = authenticate(store, params.client_id.as_deref(), client_secret).await?;
+}
+
+/// [`redeem_code`] for a client already authenticated with [`authenticate`].
+///
+/// # Errors
+/// The OAuth refusal, or the store's.
+pub async fn redeem_for(
+    store: &dyn Store,
+    client: Client,
+    params: &TokenParams,
+) -> Result<Redeemed, Failure> {
     let code_hash = sha256_hex(&params.code);
     let invalid = || Failure::from(OidcError::new(ErrorCode::InvalidGrant, INVALID_CODE));
     let now = Utc::now();

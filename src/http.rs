@@ -675,27 +675,60 @@ async fn token(State(p): State<Provider>, req: Request) -> Response {
         Ok(r) => r,
         Err(e) => return token_refusal(&p, &e, used_basic),
     };
-    // Failed client logins and bad codes count against the caller's address.
-    let attempt = match p.0.throttle.get() {
+    if let Err(e) = flow::check_grant_type(&request.params) {
+        return token_refusal(&p, &e, used_basic);
+    }
+    let store = tenant.store.as_ref();
+    let throttle = p.0.throttle.get();
+    let ip = ClientIp::from_parts(&parts.extensions, &parts.headers);
+    let ip_key = rustango::middleware::real_ip::client_ip(&parts.extensions, &parts.headers)
+        .map_or_else(|| "unknown".to_owned(), |a| a.to_string());
+    // The client first: a hash compare, cheap. Only then the throttle, so
+    // strangers' failures never count against a client that signs in.
+    let client = match flow::authenticate(
+        store,
+        request.params.client_id.as_deref(),
+        request.secret.as_deref(),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(Failure::Refused(e)) => {
+            // Counted against the caller's address only.
+            if let Some(t) = throttle {
+                let scope = LoginScope::Sso(format!("oidc-token/{}/ip/{ip_key}", tenant.id));
+                match t.begin(&scope, &ip, "").await {
+                    Ok(a) => a.failed().await,
+                    Err(r) => return throttled(r),
+                }
+            }
+            return token_refusal(&p, &e, used_basic);
+        }
+        Err(Failure::Internal(e)) => return no_store(server_error(&e)),
+    };
+    // Bad codes count against the client. Anyone can name a public
+    // client, so its failures count per address as well.
+    let attempt = match throttle {
         None => None,
         Some(t) => {
-            let scope = LoginScope::Sso(format!("oidc-token/{}", tenant.id));
-            let ip = ClientIp::from_parts(&parts.extensions, &parts.headers);
-            let who = request.params.client_id.clone().unwrap_or_default();
-            match t.begin(&scope, &ip, &who).await {
+            let id = &client.client_id;
+            let (scope, ip) = if client.is_public {
+                let key = format!("oidc-token/{}/client/{id}/ip/{ip_key}", tenant.id);
+                (LoginScope::Sso(key), ip)
+            } else {
+                let key = format!("oidc-token/{}/client/{id}", tenant.id);
+                (LoginScope::Sso(key), ClientIp::default())
+            };
+            match t.begin(&scope, &ip, id).await {
                 Ok(a) => Some(a),
                 Err(r) => return throttled(r),
             }
         }
     };
-    let result = issue_tokens(&p, &tenant, &request).await;
+    let result = issue_tokens(&p, &tenant, client, &request).await;
     if let Some(a) = attempt {
         match &result {
-            Err(Failure::Refused(e))
-                if matches!(e.code, ErrorCode::InvalidClient | ErrorCode::InvalidGrant) =>
-            {
-                a.failed().await;
-            }
+            Err(Failure::Refused(e)) if e.code == ErrorCode::InvalidGrant => a.failed().await,
             _ => a.succeeded().await,
         }
     }
@@ -706,10 +739,15 @@ async fn token(State(p): State<Provider>, req: Request) -> Response {
     }
 }
 
-async fn issue_tokens(p: &Provider, tenant: &Tenant, r: &TokenRequest) -> Result<Value, Failure> {
+async fn issue_tokens(
+    p: &Provider,
+    tenant: &Tenant,
+    client: crate::store::Client,
+    r: &TokenRequest,
+) -> Result<Value, Failure> {
     let store = tenant.store.as_ref();
     let s = &p.0.settings;
-    let redeemed = flow::redeem_code(store, &r.params, r.secret.as_deref()).await?;
+    let redeemed = flow::redeem_for(store, client, &r.params).await?;
     let gone = || {
         Failure::from(OidcError::new(
             ErrorCode::InvalidGrant,
