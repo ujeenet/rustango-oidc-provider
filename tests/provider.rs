@@ -1,0 +1,820 @@
+//! The provider end to end on one tenant: only registered clients, exact
+//! redirects, PKCE, one-time codes, scoped claims.
+
+mod common;
+
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use common::*;
+use rustango::auth::jwt::{decode_with_key, PublicKey, Validation};
+use rustango_oidc_provider::{flow, ClientCreate, ClientUpdate, Store as _};
+use serde_json::{json, Value};
+
+/// Fields to change in a request; `None` drops one.
+type Overrides<'a> = &'a [(&'a str, Option<&'a str>)];
+
+// Discovery and keys
+
+#[tokio::test]
+async fn discovery_lists_only_what_is_supported() {
+    let h = harness().await;
+    let d = h
+        .get("a.test", "/auth/oidc/.well-known/openid-configuration", &[])
+        .await
+        .json();
+    assert_eq!(d["issuer"], "https://a.test");
+    assert_eq!(d["response_types_supported"], json!(["code"]));
+    assert_eq!(d["code_challenge_methods_supported"], json!(["S256"]));
+    assert!(d["token_endpoint_auth_methods_supported"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("none")));
+    assert_eq!(d["token_endpoint"], "https://a.test/auth/oidc/token");
+    // Also where clients look for it by the issuer alone.
+    let root = h
+        .get("a.test", "/.well-known/openid-configuration", &[])
+        .await
+        .json();
+    assert_eq!(root, d);
+}
+
+#[tokio::test]
+async fn jwks_publishes_the_tenant_key() {
+    let h = harness().await;
+    let j = h
+        .get("a.test", "/auth/oidc/.well-known/jwks.json", &[])
+        .await
+        .json();
+    assert_eq!(j["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(j["keys"][0]["kty"], "EC");
+    // The private key is sealed in the store, never plain.
+    let key = h.a.keys().await.unwrap().remove(0);
+    assert!(!key.sealed_private.contains("PRIVATE KEY"));
+}
+
+// Authorize
+
+#[tokio::test]
+async fn consent_page_for_a_registered_client() {
+    let h = harness().await;
+    let q = form(&[
+        ("client_id", "report-app"),
+        ("redirect_uri", REDIRECT),
+        ("response_type", "code"),
+        ("scope", "openid"),
+    ]);
+    let r = h
+        .get(
+            "a.test",
+            &format!("/auth/oidc/authorize?{q}"),
+            &[(USER_HEADER, "7")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.text.contains("Report app"));
+    assert!(r.text.contains("name=\"_csrf\""));
+    assert_eq!(r.headers["cache-control"], "no-store");
+}
+
+#[tokio::test]
+async fn unknown_client_or_redirect_gets_no_page_and_no_redirect() {
+    let h = harness().await;
+    for (id, uri) in [
+        ("nobody", REDIRECT.to_owned()),
+        ("report-app", format!("{REDIRECT}/evil")),
+        ("report-app", "https://app.example.edu/".to_owned()),
+    ] {
+        let q = form(&[("client_id", id), ("redirect_uri", &uri)]);
+        let r = h
+            .get("a.test", &format!("/auth/oidc/authorize?{q}"), &[])
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{id} {uri}");
+        assert!(r.location().is_none());
+    }
+}
+
+#[tokio::test]
+async fn other_problems_go_back_to_the_registered_redirect() {
+    let h = harness().await;
+    let q = form(&[
+        ("client_id", "report-app"),
+        ("redirect_uri", REDIRECT),
+        ("scope", "openid profile"),
+        ("state", "s9"),
+    ]);
+    let r = h
+        .get("a.test", &format!("/auth/oidc/authorize?{q}"), &[])
+        .await;
+    assert_eq!(r.status, StatusCode::FOUND);
+    let loc = url::Url::parse(&r.location().unwrap()).unwrap();
+    let q: Vec<(String, String)> = loc.query_pairs().into_owned().collect();
+    assert!(q.contains(&("error".into(), "invalid_scope".into())));
+    assert!(q.contains(&("state".into(), "s9".into())));
+}
+
+#[tokio::test]
+async fn issues_a_code_back_to_the_redirect() {
+    let h = harness().await;
+    let a = h.authorize(&[]).await.json();
+    let target = url::Url::parse(a["redirect_uri"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        format!(
+            "{}://{}{}",
+            target.scheme(),
+            target.host_str().unwrap(),
+            target.path()
+        ),
+        REDIRECT
+    );
+    assert!(target.query_pairs().any(|(k, v)| k == "state" && v == "s1"));
+    // Only a hash is kept, so the table can't be used to replay codes.
+    let stored = h.a.codes();
+    assert_eq!(stored.len(), 1);
+    assert_ne!(stored[0].code_hash, a["code"].as_str().unwrap());
+}
+
+#[tokio::test]
+async fn refusals() {
+    let h = harness().await;
+    let ch = challenge_for(&verifier());
+    let cases: [(Overrides, &str); 7] = [
+        (&[("client_id", Some("nobody"))], "invalid_client"),
+        (
+            &[("redirect_uri", Some("https://app.example.edu/callbackx"))],
+            "invalid_request",
+        ),
+        (&[("scope", Some("email"))], "invalid_scope"),
+        (&[("scope", Some("openid profile"))], "invalid_scope"),
+        (
+            &[("response_type", Some("token"))],
+            "unsupported_response_type",
+        ),
+        (
+            &[
+                ("client_id", Some("browser-app")),
+                ("scope", Some("openid")),
+            ],
+            "invalid_request",
+        ),
+        (
+            &[
+                ("code_challenge", Some(ch.as_str())),
+                ("code_challenge_method", Some("plain")),
+            ],
+            "invalid_request",
+        ),
+    ];
+    for (overrides, error) in cases {
+        let r = h.authorize(overrides).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{overrides:?}");
+        assert_eq!(r.error(), error, "{overrides:?}");
+    }
+    assert!(h.a.codes().is_empty());
+}
+
+#[tokio::test]
+async fn a_repeated_parameter_is_refused() {
+    let h = harness().await;
+    let uri = format!(
+        "/auth/oidc/authorize?client_id=report-app&redirect_uri={REDIRECT}&redirect_uri=javascript:alert(1)&scope=openid"
+    );
+    let r = h.get("a.test", &uri, &[]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.location().is_none());
+    assert!(r.text.contains("redirect_uri"));
+}
+
+#[tokio::test]
+async fn needs_sign_in() {
+    let h = harness().await;
+    let r = h
+        .post_json(
+            "a.test",
+            "/auth/oidc/authorize",
+            None,
+            json!({"client_id": "x"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn inactive_client_is_unknown() {
+    let h = harness().await;
+    let off = ClientUpdate {
+        active: Some(false),
+        ..ClientUpdate::default()
+    };
+    flow::update_client(&h.a, "report-app", off).await.unwrap();
+    assert_eq!(h.authorize(&[]).await.error(), "invalid_client");
+}
+
+#[tokio::test]
+async fn the_form_answer_needs_the_csrf_token_and_can_refuse() {
+    let h = harness().await;
+    let base = [
+        ("client_id", "report-app"),
+        ("redirect_uri", REDIRECT),
+        ("scope", "openid"),
+        ("state", "s2"),
+    ];
+    let mut no_token = base.to_vec();
+    no_token.push(("decision", "approve"));
+    let r = h
+        .post_form(
+            "a.test",
+            "/auth/oidc/authorize",
+            form(&no_token),
+            &[(USER_HEADER, "7")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    let token = "t0k3n-abcdefghijklmnopqrstuvwxyz012345678";
+    let cookie = format!("rustango_csrf={token}");
+    let mut deny = base.to_vec();
+    deny.extend([("decision", "deny"), ("_csrf", token)]);
+    let r = h
+        .post_form(
+            "a.test",
+            "/auth/oidc/authorize",
+            form(&deny),
+            &[(USER_HEADER, "7"), ("cookie", &cookie)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FOUND);
+    let loc = r.location().unwrap();
+    assert!(
+        loc.contains("error=access_denied") && loc.contains("state=s2"),
+        "{loc}"
+    );
+
+    let mut approve = base.to_vec();
+    approve.extend([("decision", "approve"), ("_csrf", token)]);
+    let r = h
+        .post_form(
+            "a.test",
+            "/auth/oidc/authorize",
+            form(&approve),
+            &[(USER_HEADER, "7"), ("cookie", &cookie)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert!(r.location().unwrap().contains("code="));
+}
+
+// Token
+
+#[tokio::test]
+async fn confidential_client_gets_an_id_token() {
+    let h = harness().await;
+    let r = h.token(&h.code(&[]).await, None, false, &[]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.headers["cache-control"], "no-store");
+    let token = r.json()["id_token"].as_str().unwrap().to_owned();
+    let (header, _) = decode_parts(&token);
+    let jwks = h
+        .get("a.test", "/auth/oidc/.well-known/jwks.json", &[])
+        .await
+        .json();
+    // The kid matches the published key, so clients can find it.
+    assert_eq!(header["kid"], jwks["keys"][0]["kid"]);
+    let key = h.a.keys().await.unwrap().remove(0);
+    let claims = decode_with_key(
+        &token,
+        &PublicKey::from_pem(&key.public_pem).unwrap(),
+        &Validation::new()
+            .issuer("https://a.test")
+            .audience("report-app"),
+    )
+    .unwrap();
+    assert_eq!(claims.subject(), Some("7"));
+    assert_eq!(claims.get::<String>("nonce").as_deref(), Some("n1"));
+    // Granted openid and email: the email, but not the name.
+    assert_eq!(
+        claims.get::<String>("email").as_deref(),
+        Some("testuser@example.com")
+    );
+    assert!(claims.get::<String>("name").is_none());
+}
+
+#[tokio::test]
+async fn rs256_keys_work_too() {
+    let mut s = settings();
+    s.algorithm = rustango_oidc_provider::Algorithm::Rs256;
+    let h = harness_with(s, rustango_oidc_provider::TokenThrottle::Off).await;
+    let r = h.token(&h.code(&[]).await, None, false, &[]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (header, _) = decode_parts(r.json()["id_token"].as_str().unwrap());
+    assert_eq!(header["alg"], "RS256");
+    let jwks = h
+        .get("a.test", "/auth/oidc/.well-known/jwks.json", &[])
+        .await
+        .json();
+    assert_eq!(jwks["keys"][0]["kty"], "RSA");
+}
+
+#[tokio::test]
+async fn openid_only_gets_no_email_or_name() {
+    let h = harness().await;
+    let r = h
+        .token(
+            &h.code(&[("scope", Some("openid"))]).await,
+            None,
+            false,
+            &[],
+        )
+        .await;
+    let (_, claims) = decode_parts(r.json()["id_token"].as_str().unwrap());
+    assert!(claims.get("email").is_none() && claims.get("name").is_none());
+    assert_eq!(r.json()["scope"], "openid");
+}
+
+#[tokio::test]
+async fn client_can_authenticate_with_basic() {
+    let h = harness().await;
+    assert_eq!(
+        h.token(&h.code(&[]).await, None, true, &[]).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn public_client_with_pkce() {
+    let h = harness().await;
+    let v = verifier();
+    let ch = challenge_for(&v);
+    let code = h
+        .code(&[
+            ("client_id", Some("browser-app")),
+            ("scope", Some("openid")),
+            ("code_challenge", Some(&ch)),
+            ("code_challenge_method", Some("S256")),
+        ])
+        .await;
+    let r = h
+        .token(
+            &code,
+            Some(""),
+            false,
+            &[
+                ("client_id", Some("browser-app")),
+                ("code_verifier", Some(&v)),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+}
+
+#[tokio::test]
+async fn failed_client_logins_all_read_the_same() {
+    let h = harness().await;
+    let unknown = h
+        .token(
+            &h.code(&[]).await,
+            None,
+            false,
+            &[("client_id", Some("nobody"))],
+        )
+        .await;
+    let wrong = h.token(&h.code(&[]).await, Some("wrong"), false, &[]).await;
+    assert_eq!(unknown.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(unknown.json(), wrong.json());
+    assert_eq!(wrong.error(), "invalid_client");
+    let basic = h.token(&h.code(&[]).await, Some("wrong"), true, &[]).await;
+    assert_eq!(basic.headers["www-authenticate"], "Basic realm=\"oidc\"");
+}
+
+#[tokio::test]
+async fn two_client_ids_with_basic_ask_for_basic() {
+    let h = harness().await;
+    let code = h.code(&[]).await;
+    let basic = format!(
+        "Basic {}",
+        base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("report-app:{}", h.secret)
+        )
+    );
+    let body = form(&[
+        ("grant_type", "authorization_code"),
+        ("code", &code),
+        ("redirect_uri", REDIRECT),
+        ("client_id", "other-app"),
+    ]);
+    let r = h
+        .post_form(
+            "a.test",
+            "/auth/oidc/token",
+            body,
+            &[("authorization", &basic)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.headers["www-authenticate"], "Basic realm=\"oidc\"");
+}
+
+#[tokio::test]
+async fn bad_codes_and_redirects_are_invalid_grant() {
+    let h = harness().await;
+    let r = h
+        .token(
+            &h.code(&[]).await,
+            None,
+            false,
+            &[(
+                "redirect_uri",
+                Some("https://app.example.edu/callback/caf\u{e9}"),
+            )],
+        )
+        .await;
+    assert_eq!(
+        (r.status, r.error().as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_grant")
+    );
+    let r = h
+        .token(
+            &h.code(&[]).await,
+            None,
+            false,
+            &[(
+                "redirect_uri",
+                Some("https://app.example.edu/callback/other"),
+            )],
+        )
+        .await;
+    assert_eq!(r.error(), "invalid_grant");
+    let code = h.code(&[]).await;
+    h.a.edit_codes(|codes| {
+        for c in codes {
+            c.expires_at = chrono::DateTime::from_timestamp(946_684_800, 0).unwrap();
+        }
+    });
+    assert_eq!(
+        h.token(&code, None, false, &[]).await.error(),
+        "invalid_grant"
+    );
+}
+
+#[tokio::test]
+async fn code_lives_ten_minutes() {
+    let h = harness().await;
+    h.code(&[]).await;
+    let c = h.a.codes().remove(0);
+    assert_eq!((c.expires_at - c.created_at).num_seconds(), 600);
+}
+
+#[tokio::test]
+async fn token_answer_carries_a_bearer_token() {
+    let h = harness().await;
+    let b = h.token(&h.code(&[]).await, None, false, &[]).await.json();
+    assert_eq!(b["access_token"], b["id_token"]);
+    assert_eq!(b["token_type"], "Bearer");
+    assert_eq!(b["expires_in"], 600);
+}
+
+#[tokio::test]
+async fn a_switched_off_client_cannot_redeem_its_codes() {
+    let h = harness().await;
+    let code = h.code(&[]).await;
+    let off = ClientUpdate {
+        active: Some(false),
+        ..ClientUpdate::default()
+    };
+    flow::update_client(&h.a, "report-app", off).await.unwrap();
+    let r = h.token(&code, None, false, &[]).await;
+    assert_eq!(
+        (r.status, r.error().as_str()),
+        (StatusCode::UNAUTHORIZED, "invalid_client")
+    );
+}
+
+/// A store where another request spends every code just before ours does.
+#[tokio::test]
+async fn only_one_of_two_racing_requests_wins() {
+    let h = harness().await;
+    let code = h.code(&[]).await;
+    let racing = Racing(h.a.clone());
+    let params = rustango_oidc_provider::TokenParams::from_fields(
+        json!({"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT, "client_id": "report-app"})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    match flow::redeem_code(&racing, &params, Some(&h.secret)).await {
+        Err(rustango_oidc_provider::Failure::Refused(e)) => {
+            assert_eq!(e.code.as_str(), "invalid_grant")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_replayed_code_is_refused_and_revokes_its_token() {
+    let h = harness().await;
+    let code = h.code(&[]).await;
+    let first = h.token(&code, None, false, &[]).await;
+    assert_eq!(first.status, StatusCode::OK);
+    let token = first.json()["id_token"].as_str().unwrap().to_owned();
+    assert_eq!(h.userinfo_on("a.test", &token).await.status, StatusCode::OK);
+    assert_eq!(
+        h.token(&code, None, false, &[]).await.error(),
+        "invalid_grant"
+    );
+    let r = h.userinfo_on("a.test", &token).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.text.contains("revoked"));
+}
+
+#[tokio::test]
+async fn failed_attempt_does_not_spend_the_code() {
+    let h = harness().await;
+    let code = h.code(&[]).await;
+    let r = h
+        .token(
+            &code,
+            None,
+            false,
+            &[("redirect_uri", Some("https://app.example.edu/callbackx"))],
+        )
+        .await;
+    assert_eq!(r.error(), "invalid_grant");
+    assert_eq!(
+        h.token(&code, None, false, &[]).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn bad_pkce() {
+    let h = harness().await;
+    let v = verifier();
+    let ch = challenge_for(&v);
+    let code = h
+        .code(&[
+            ("code_challenge", Some(&ch)),
+            ("code_challenge_method", Some("S256")),
+        ])
+        .await;
+    assert_eq!(
+        h.token(&code, None, false, &[]).await.error(),
+        "invalid_grant"
+    );
+    let w = "w".repeat(43);
+    assert_eq!(
+        h.token(&code, None, false, &[("code_verifier", Some(&w))])
+            .await
+            .error(),
+        "invalid_grant"
+    );
+    // A verifier for a code that had no challenge is refused too.
+    let plain = h.code(&[]).await;
+    assert_eq!(
+        h.token(&plain, None, false, &[("code_verifier", Some(&v))])
+            .await
+            .error(),
+        "invalid_grant"
+    );
+}
+
+#[tokio::test]
+async fn code_from_another_client() {
+    let h = harness().await;
+    let (_, other_secret) = flow::create_client(
+        &h.a,
+        ClientCreate::parse(
+            &json!({"client_id": "other-app", "name": "Other", "redirect_uris": [REDIRECT]}),
+            &settings().scopes,
+        )
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let other_secret = other_secret.unwrap();
+    let r = h
+        .token(
+            &h.code(&[]).await,
+            Some(&other_secret),
+            false,
+            &[("client_id", Some("other-app"))],
+        )
+        .await;
+    assert_eq!(r.error(), "invalid_grant");
+}
+
+#[tokio::test]
+async fn public_client_sending_a_secret() {
+    let h = harness().await;
+    let v = verifier();
+    let ch = challenge_for(&v);
+    let code = h
+        .code(&[
+            ("client_id", Some("browser-app")),
+            ("scope", Some("openid")),
+            ("code_challenge", Some(&ch)),
+            ("code_challenge_method", Some("S256")),
+        ])
+        .await;
+    let r = h
+        .token(
+            &code,
+            Some("anything"),
+            false,
+            &[
+                ("client_id", Some("browser-app")),
+                ("code_verifier", Some(&v)),
+            ],
+        )
+        .await;
+    assert_eq!(
+        (r.status, r.error().as_str()),
+        (StatusCode::UNAUTHORIZED, "invalid_client")
+    );
+}
+
+#[tokio::test]
+async fn a_code_stops_working_when_its_redirect_is_removed() {
+    let h = harness().await;
+    let code = h.code(&[]).await;
+    let change = ClientUpdate {
+        redirect_uris: Some(vec!["https://app.example.edu/new".into()]),
+        ..ClientUpdate::default()
+    };
+    flow::update_client(&h.a, "report-app", change)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.token(&code, None, false, &[]).await.error(),
+        "invalid_grant"
+    );
+}
+
+#[tokio::test]
+async fn spent_codes_are_purged() {
+    let h = harness().await;
+    assert_eq!(
+        h.token(&h.code(&[]).await, None, false, &[]).await.status,
+        StatusCode::OK
+    );
+    h.code(&[]).await;
+    assert_eq!(h.a.codes().len(), 1);
+}
+
+#[tokio::test]
+async fn body_shapes() {
+    let h = harness().await;
+    let code = h.code(&[]).await;
+    let repeated = format!(
+        "{}&redirect_uri=https%3A%2F%2Fapp.example.edu%2Fother",
+        form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", REDIRECT),
+            ("client_id", "report-app"),
+            ("client_secret", &h.secret),
+        ])
+    );
+    let r = h
+        .post_form("a.test", "/auth/oidc/token", repeated, &[])
+        .await;
+    assert_eq!(r.error(), "invalid_request");
+    let r = h
+        .post_json("a.test", "/auth/oidc/token", None, json!([1]))
+        .await;
+    assert_eq!(r.error(), "invalid_request");
+    let r = h
+        .token(&code, None, false, &[("grant_type", Some("password"))])
+        .await;
+    assert_eq!(r.error(), "unsupported_grant_type");
+    let r = h
+        .post_json(
+            "a.test",
+            "/auth/oidc/token",
+            None,
+            json!({"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT,
+                   "client_id": "report-app", "client_secret": h.secret}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+}
+
+#[tokio::test]
+async fn failed_token_calls_are_throttled() {
+    use rustango::auth::login_throttle::{LoginLimits, LoginThrottle};
+    let limits = LoginLimits::default().with_global_limit(3);
+    let h = harness_with(
+        settings(),
+        rustango_oidc_provider::TokenThrottle::Own(LoginThrottle::new(limits)),
+    )
+    .await;
+    let mut statuses = Vec::new();
+    for _ in 0..5 {
+        statuses.push(h.token("nope", Some("wrong"), false, &[]).await.status);
+    }
+    assert_eq!(statuses[0], StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        *statuses.last().unwrap(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "{statuses:?}"
+    );
+}
+
+// Userinfo
+
+#[tokio::test]
+async fn userinfo_shows_only_the_granted_claims() {
+    let h = harness().await;
+    let r = h
+        .userinfo_on("a.test", &h.id_token("openid email").await)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        r.json(),
+        json!({"sub": "7", "email": "testuser@example.com"})
+    );
+    let r = h.userinfo_on("a.test", &h.id_token("openid").await).await;
+    assert_eq!(r.json(), json!({"sub": "7"}));
+}
+
+#[tokio::test]
+async fn userinfo_refuses_a_token_whose_client_is_off() {
+    let h = harness().await;
+    let token = h.id_token("openid email").await;
+    let off = ClientUpdate {
+        active: Some(false),
+        ..ClientUpdate::default()
+    };
+    flow::update_client(&h.a, "report-app", off).await.unwrap();
+    let r = h.userinfo_on("a.test", &token).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.headers["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .contains("invalid_token"));
+}
+
+#[tokio::test]
+async fn userinfo_refuses_a_missing_or_bad_token() {
+    let h = harness().await;
+    let r = h.get("a.test", "/auth/oidc/userinfo", &[]).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.headers["www-authenticate"], "Bearer");
+    let r = h.userinfo_on("a.test", "not-a-token").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.headers["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .contains("invalid_token"));
+}
+
+// Keys
+
+#[tokio::test]
+async fn rotation_keeps_the_old_key_published_until_its_tokens_expire() {
+    let h = harness().await;
+    let token = h.id_token("openid").await;
+    let tenant = rustango_oidc_provider::Tenant {
+        id: "a".into(),
+        issuer: "https://a.test".into(),
+        store: Arc::new(h.a.clone()),
+        extensions: axum::http::Extensions::new(),
+    };
+    let old = decode_parts(&token).0["kid"].as_str().unwrap().to_owned();
+    let new = h.provider.rotate_keys(&tenant).await.unwrap();
+    assert_ne!(old, new);
+    let jwks = h
+        .get("a.test", "/auth/oidc/.well-known/jwks.json", &[])
+        .await
+        .json();
+    let kids: Vec<&str> = jwks["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["kid"].as_str().unwrap())
+        .collect();
+    assert!(kids.contains(&old.as_str()) && kids.contains(&new.as_str()));
+    // A token from the old key still works; new tokens use the new key.
+    assert_eq!(h.userinfo_on("a.test", &token).await.status, StatusCode::OK);
+    let next = h.id_token("openid").await;
+    assert_eq!(decode_parts(&next).0["kid"], Value::String(new));
+    // Long after, the old key is gone.
+    let mut keys = h.a.keys().await.unwrap();
+    for k in &mut keys {
+        if k.kid == old {
+            h.a.delete_key(&k.kid).await.unwrap();
+            k.retired_at = Some(chrono::DateTime::from_timestamp(946_684_800, 0).unwrap());
+            h.a.insert_key(k).await.unwrap();
+        }
+    }
+    let jwks = h
+        .get("a.test", "/auth/oidc/.well-known/jwks.json", &[])
+        .await
+        .json();
+    assert_eq!(jwks["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        h.userinfo_on("a.test", &token).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
