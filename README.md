@@ -120,6 +120,8 @@ signing keys, all in its own store.
 
 ```sh
 cargo test --features sqlite
+# Also on MySQL: a server URL whose user may create databases.
+OIDC_TEST_MYSQL_URL=mysql://root:pw@127.0.0.1:3306 cargo test --features sqlite,mysql
 ```
 
 The tests cover the protocol on `MemoryStore`, the same flow on

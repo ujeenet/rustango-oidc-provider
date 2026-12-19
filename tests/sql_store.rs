@@ -1,4 +1,6 @@
-//! The SQL store on SQLite: the whole flow, and each tenant in its own database.
+//! The SQL store: the whole flow, and each tenant in its own database.
+//! Runs on SQLite, and on MySQL when `OIDC_TEST_MYSQL_URL` is set
+//! (a server URL whose user may create databases).
 
 mod common;
 
@@ -29,12 +31,47 @@ async fn database(name: &str) -> SqlStore {
 
 #[tokio::test]
 async fn the_flow_runs_on_sql_tenants() {
+    run_flow(database("a").await, database("b").await).await;
+}
+
+/// The same flow on MySQL, one database per tenant. Skipped without
+/// `OIDC_TEST_MYSQL_URL`.
+#[cfg(feature = "mysql")]
+#[tokio::test]
+async fn the_flow_runs_on_mysql_tenants() {
+    let Ok(url) = std::env::var("OIDC_TEST_MYSQL_URL") else {
+        eprintln!("OIDC_TEST_MYSQL_URL not set: skipped");
+        return;
+    };
+    let url = url.trim_end_matches('/').to_owned();
+    let admin = Pool::connect(&url).await.unwrap();
+    let tag = rand::random::<u32>();
+    let mut stores = Vec::new();
+    for t in ["a", "b"] {
+        let db = format!("oidc_test_{t}_{tag}");
+        rustango::sql::raw_execute_pool(&format!("CREATE DATABASE {db}"), vec![], &admin)
+            .await
+            .unwrap();
+        let store = SqlStore::new(Pool::connect(&format!("{url}/{db}")).await.unwrap());
+        store.create_tables().await.unwrap();
+        store.create_tables().await.unwrap();
+        stores.push((db, store));
+    }
+    let b = stores.pop().unwrap();
+    let a = stores.pop().unwrap();
+    run_flow(a.1, b.1).await;
+    for db in [a.0, b.0] {
+        rustango::sql::raw_execute_pool(&format!("DROP DATABASE {db}"), vec![], &admin)
+            .await
+            .unwrap();
+    }
+}
+
+async fn run_flow(a: SqlStore, b: SqlStore) {
     std::env::set_var(
         "RUSTANGO_SECRET_KEY",
         "a-test-key-that-is-long-enough-0123456789",
     );
-    let a = database("a").await;
-    let b = database("b").await;
     let scopes = settings().scopes;
     let mut secret = String::new();
     for s in [&a, &b] {

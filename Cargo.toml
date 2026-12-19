@@ -15,7 +15,7 @@ repository = "https://github.com/ujeenet/rustango-oidc-provider"
 
 [package.metadata.docs.rs]
 # rustango needs one database backend to build.
-features = ["sqlite"]
+features = ["mysql"]
 
 [features]
 default = []
