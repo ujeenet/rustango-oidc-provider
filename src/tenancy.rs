@@ -16,8 +16,9 @@ use crate::store::Store;
 type MakeStore = dyn Fn(&Pool) -> Arc<dyn Store> + Send + Sync;
 type IssuerOf = dyn Fn(&Org) -> Option<String> + Send + Sync;
 
-/// Resolves the tenant the way rustango's `TenantScope` does (host, port
-/// or path prefix), and opens its store on the tenant's own pool.
+/// Resolves the tenant the way rustango's `TenantScope` does, by host or
+/// port, and opens its store on the tenant's own pool. Tenants found by a
+/// path prefix (`example.com/acme`) are not supported in 0.1.
 ///
 /// The issuer never comes from the request. It is, in order:
 /// - what [`RustangoTenants::issuer`] returns for the tenant;
@@ -54,7 +55,7 @@ impl RustangoTenants {
     /// Each tenant's issuer, such as `https://acme.example.com`: the whole
     /// URL tokens carry as `iss`, with no trailing `/`. Return `None` to
     /// use the tenant's `host_pattern`. Needed for tenants found by a
-    /// wildcard host, a port or a path prefix.
+    /// wildcard host or a port.
     #[must_use]
     pub fn issuer(
         mut self,

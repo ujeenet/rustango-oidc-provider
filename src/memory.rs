@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 
 use crate::error::BoxError;
 use crate::store::{Client, Code, Grant, NewCode, SigningKey, Store};
+use crate::types::ClientUpdate;
 
 #[derive(Default)]
 struct Data {
@@ -31,6 +32,13 @@ impl MemoryStore {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Change one client in place; `false` when there is none.
+    fn edit_client(&self, client_id: &str, f: impl FnOnce(&mut Client)) -> bool {
+        let mut d = self.data();
+        let found = d.clients.iter_mut().find(|c| c.client_id == client_id);
+        found.map(f).is_some()
     }
 
     /// Change stored codes in place, for tests (an expired code, a race).
@@ -71,19 +79,39 @@ impl Store for MemoryStore {
         Ok(true)
     }
 
-    async fn update_client(&self, client: &Client) -> Result<bool, BoxError> {
-        let mut d = self.data();
-        match d
-            .clients
-            .iter_mut()
-            .find(|c| c.client_id == client.client_id)
-        {
-            Some(slot) => {
-                *slot = client.clone();
-                Ok(true)
+    async fn update_client(
+        &self,
+        client_id: &str,
+        changes: &ClientUpdate,
+        at: DateTime<Utc>,
+    ) -> Result<bool, BoxError> {
+        Ok(self.edit_client(client_id, |c| {
+            if let Some(name) = &changes.name {
+                c.name.clone_from(name);
             }
-            None => Ok(false),
-        }
+            if let Some(uris) = &changes.redirect_uris {
+                c.redirect_uris.clone_from(uris);
+            }
+            if let Some(scopes) = &changes.allowed_scopes {
+                c.allowed_scopes.clone_from(scopes);
+            }
+            if let Some(active) = changes.active {
+                c.active = active;
+            }
+            c.updated_at = at;
+        }))
+    }
+
+    async fn set_secret_hash(
+        &self,
+        client_id: &str,
+        hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<bool, BoxError> {
+        Ok(self.edit_client(client_id, |c| {
+            c.secret_hash = Some(hash.to_owned());
+            c.updated_at = at;
+        }))
     }
 
     async fn delete_client(&self, client_id: &str) -> Result<bool, BoxError> {

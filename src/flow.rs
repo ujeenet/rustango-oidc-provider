@@ -14,7 +14,7 @@ use crate::settings::Settings;
 use crate::store::{Client, Code, Grant, NewCode, Store};
 use crate::types::{
     AuthorizeParams, ClientCreate, ClientUpdate, TokenParams, GRANT_AUTHORIZATION_CODE, OPENID,
-    RESPONSE_TYPE_CODE, S256,
+    RESPONSE_MODE_QUERY, RESPONSE_TYPE_CODE, S256,
 };
 
 /// Bytes in a client secret: long enough that guessing is hopeless.
@@ -147,24 +147,10 @@ pub async fn update_client(
     supported_scopes: &[String],
 ) -> Result<Client, ClientError> {
     let data = data.check(supported_scopes).map_err(ClientError::Invalid)?;
-    let mut client = get_client(store, client_id).await?;
-    if let Some(name) = data.name {
-        client.name = name;
-    }
-    if let Some(uris) = data.redirect_uris {
-        client.redirect_uris = uris;
-    }
-    if let Some(scopes) = data.allowed_scopes {
-        client.allowed_scopes = scopes;
-    }
-    if let Some(active) = data.active {
-        client.active = active;
-    }
-    client.updated_at = Utc::now();
-    if !store.update_client(&client).await? {
+    if !store.update_client(client_id, &data, Utc::now()).await? {
         return Err(ClientError::NotFound(client_id.to_owned()));
     }
-    Ok(client)
+    get_client(store, client_id).await
 }
 
 /// Give a confidential client a new secret. The old one stops working at once.
@@ -175,17 +161,14 @@ pub async fn rotate_secret(
     store: &dyn Store,
     client_id: &str,
 ) -> Result<(Client, String), ClientError> {
-    let mut client = get_client(store, client_id).await?;
-    if client.is_public {
+    if get_client(store, client_id).await?.is_public {
         return Err(ClientError::PublicHasNoSecret);
     }
     let (secret, hash) = new_secret();
-    client.secret_hash = Some(hash);
-    client.updated_at = Utc::now();
-    if !store.update_client(&client).await? {
+    if !store.set_secret_hash(client_id, &hash, Utc::now()).await? {
         return Err(ClientError::NotFound(client_id.to_owned()));
     }
-    Ok((client, secret))
+    Ok((get_client(store, client_id).await?, secret))
 }
 
 /// Remove a client and any codes it still holds.
@@ -250,26 +233,38 @@ pub async fn check_client_and_redirect(
     Ok(client)
 }
 
-/// Refuse what the provider does not do: `prompt` other than `consent`,
-/// and `max_age`.
+/// Refuse what the provider does not do, instead of ignoring it: `prompt`
+/// other than `consent`, `max_age`, `request`, `request_uri`,
+/// `response_mode` other than `query`, and `claims`.
 ///
 /// # Errors
-/// `invalid_request`.
+/// `request_not_supported`, `request_uri_not_supported` or `invalid_request`.
 pub fn check_unsupported(
     fields: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), OidcError> {
     let text = |k: &str| fields.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let refuse = |code, why: &str| Err(OidcError::new(code, why));
+    if !text("request").is_empty() {
+        return refuse(ErrorCode::RequestNotSupported, "request is not supported");
+    }
+    if !text("request_uri").is_empty() {
+        return refuse(
+            ErrorCode::RequestUriNotSupported,
+            "request_uri is not supported",
+        );
+    }
+    let invalid = ErrorCode::InvalidRequest;
+    if !matches!(text("response_mode"), "" | RESPONSE_MODE_QUERY) {
+        return refuse(invalid, "Only response_mode=query is supported");
+    }
+    if !text("claims").is_empty() {
+        return refuse(invalid, "claims is not supported; ask for scopes");
+    }
     if text("prompt").split_whitespace().any(|p| p != "consent") {
-        return Err(OidcError::new(
-            ErrorCode::InvalidRequest,
-            "prompt is not supported, except prompt=consent",
-        ));
+        return refuse(invalid, "prompt is not supported, except prompt=consent");
     }
     if fields.contains_key("max_age") {
-        return Err(OidcError::new(
-            ErrorCode::InvalidRequest,
-            "max_age is not supported",
-        ));
+        return refuse(invalid, "max_age is not supported");
     }
     Ok(())
 }
@@ -422,7 +417,10 @@ pub async fn redeem_code(
 ) -> Result<Redeemed, Failure> {
     check_grant_type(params)?;
     let client = authenticate(store, params.client_id.as_deref(), client_secret).await?;
-    redeem_for(store, settings, client, params).await
+    check_code(store, client, params)
+        .await?
+        .spend(store, settings)
+        .await
 }
 
 /// Refuse any grant type but `authorization_code`.
@@ -440,18 +438,30 @@ pub fn check_grant_type(params: &TokenParams) -> Result<(), OidcError> {
     }
 }
 
-/// [`redeem_code`] for a client already authenticated with [`authenticate`].
+fn invalid_code() -> Failure {
+    OidcError::new(ErrorCode::InvalidGrant, INVALID_CODE).into()
+}
+
+/// A code that passed every check and is not spent yet. Do what may still
+/// fail (open the signing key) before [`CheckedCode::spend`].
+#[derive(Debug, Clone)]
+pub struct CheckedCode {
+    code: Code,
+    client: Client,
+    scopes: Vec<String>,
+}
+
+/// Every check on a code, for a client already authenticated with
+/// [`authenticate`]. A code presented again revokes the token it bought.
 ///
 /// # Errors
 /// The OAuth refusal, or the store's.
-pub async fn redeem_for(
+pub async fn check_code(
     store: &dyn Store,
-    settings: &Settings,
     client: Client,
     params: &TokenParams,
-) -> Result<Redeemed, Failure> {
+) -> Result<CheckedCode, Failure> {
     let code_hash = sha256_hex(&params.code);
-    let invalid = || Failure::from(OidcError::new(ErrorCode::InvalidGrant, INVALID_CODE));
     let now = Utc::now();
     let code = store.code(&code_hash, &client.client_id).await?;
     let Some(code) = code.filter(|c| c.used_at.is_none() && c.expires_at > now) else {
@@ -459,7 +469,7 @@ pub async fn redeem_for(
         if store.revoke_grant(&code_hash, &client.client_id).await? {
             tracing::warn!(client_id = %client.client_id, "an authorization code was replayed; its token is revoked");
         }
-        return Err(invalid());
+        return Err(invalid_code());
     };
     // Not a secret, so a plain comparison is fine.
     if code.redirect_uri.as_deref() != Some(params.redirect_uri.as_str()) {
@@ -479,45 +489,66 @@ pub async fn redeem_for(
         .is_some_and(|u| client.redirect_uris.contains(u))
         && scopes.iter().all(|s| client.allowed_scopes.contains(s));
     if !still_allowed {
-        return Err(invalid());
+        return Err(invalid_code());
     }
     check_pkce(&code, params.code_verifier.as_deref())?;
-    // The grant goes in first: a replay that sees the code spent then
-    // always finds a grant to revoke.
-    store.purge_grants(now).await?;
-    let grant = Grant {
-        token_id: new_token_id(),
-        code_hash: code_hash.clone(),
-        client_id: client.client_id.clone(),
-        subject: code.subject.clone(),
-        expires_at: now + chrono_of(settings.token_lifetime),
-        revoked: false,
-    };
-    if let Err(e) = store.insert_grant(&grant).await {
-        // A store that keeps one grant per code: another request with
-        // this code got there first. The code is used twice.
-        if store.revoke_grant(&code_hash, &client.client_id).await? {
-            tracing::warn!(client_id = %client.client_id, "an authorization code was used twice; its token is revoked");
-            return Err(invalid());
-        }
-        return Err(e.into());
-    }
-    // Spend it in one statement, so two requests racing with the same code can't both win.
-    if !store.spend_code(&code_hash, now).await? {
-        // The code is used twice: nothing it bought may work.
-        store.revoke_grant(&code_hash, &client.client_id).await?;
-        tracing::warn!(client_id = %client.client_id, "an authorization code was used twice; its token is revoked");
-        return Err(invalid());
-    }
-    Ok(Redeemed {
-        subject: code.subject,
+    Ok(CheckedCode {
+        code,
         client,
         scopes,
-        nonce: code.nonce,
-        code_hash,
-        token_id: grant.token_id,
-        expires_at: grant.expires_at,
     })
+}
+
+impl CheckedCode {
+    /// Spend the code, and store the grant of the token to issue.
+    ///
+    /// # Errors
+    /// `invalid_grant` when another request spent it first, or the store's.
+    pub async fn spend(self, store: &dyn Store, settings: &Settings) -> Result<Redeemed, Failure> {
+        let Self {
+            code,
+            client,
+            scopes,
+        } = self;
+        let code_hash = code.code_hash;
+        let now = Utc::now();
+        // The grant goes in first: a replay that sees the code spent then
+        // always finds a grant to revoke.
+        store.purge_grants(now).await?;
+        let grant = Grant {
+            token_id: new_token_id(),
+            code_hash: code_hash.clone(),
+            client_id: client.client_id.clone(),
+            subject: code.subject.clone(),
+            expires_at: now + chrono_of(settings.token_lifetime),
+            revoked: false,
+        };
+        if let Err(e) = store.insert_grant(&grant).await {
+            // A store that keeps one grant per code: another request with
+            // this code got there first. The code is used twice.
+            if store.revoke_grant(&code_hash, &client.client_id).await? {
+                tracing::warn!(client_id = %client.client_id, "an authorization code was used twice; its token is revoked");
+                return Err(invalid_code());
+            }
+            return Err(e.into());
+        }
+        // Spend it in one statement, so two requests racing with the same code can't both win.
+        if !store.spend_code(&code_hash, now).await? {
+            // The code is used twice: nothing it bought may work.
+            store.revoke_grant(&code_hash, &client.client_id).await?;
+            tracing::warn!(client_id = %client.client_id, "an authorization code was used twice; its token is revoked");
+            return Err(invalid_code());
+        }
+        Ok(Redeemed {
+            subject: code.subject,
+            client,
+            scopes,
+            nonce: code.nonce,
+            code_hash,
+            token_id: grant.token_id,
+            expires_at: grant.expires_at,
+        })
+    }
 }
 
 #[cfg(test)]

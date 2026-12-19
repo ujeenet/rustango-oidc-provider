@@ -27,6 +27,8 @@ pub const OPENID: &str = "openid";
 pub const S256: &str = "S256";
 /// The only response type.
 pub const RESPONSE_TYPE_CODE: &str = "code";
+/// The only response mode: the answer goes in the redirect's query string.
+pub const RESPONSE_MODE_QUERY: &str = "query";
 /// The only grant type.
 pub const GRANT_AUTHORIZATION_CODE: &str = "authorization_code";
 /// Hosts where a plain http redirect is allowed, for local development.
@@ -483,7 +485,7 @@ impl AuthorizeParams {
 }
 
 /// A token request. The client may also authenticate with HTTP Basic.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TokenParams {
     pub grant_type: String,
     pub code: String,
@@ -491,6 +493,17 @@ pub struct TokenParams {
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
     pub code_verifier: Option<String>,
+}
+
+/// Hides the code, the secret and the verifier, so a log line can't leak them.
+impl std::fmt::Debug for TokenParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenParams")
+            .field("grant_type", &self.grant_type)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TokenParams {
@@ -608,6 +621,22 @@ mod tests {
         assert!(ClientUpdate::parse(&json!({"is_public": true}), &scopes()).is_err());
         let u = ClientUpdate::parse(&json!({"active": false}), &scopes()).unwrap();
         assert_eq!(u.active, Some(false));
+    }
+
+    #[test]
+    fn debug_hides_what_a_token_request_proves() {
+        let verifier = "v".repeat(43);
+        let fields = json!({"grant_type": "authorization_code", "code": "the-code",
+            "redirect_uri": "https://a.example/cb", "client_id": "report-app",
+            "client_secret": "the-secret", "code_verifier": verifier});
+        let shown = format!(
+            "{:?}",
+            TokenParams::from_fields(fields.as_object().unwrap()).unwrap()
+        );
+        assert!(shown.contains("report-app"), "{shown}");
+        for hidden in ["the-code", "the-secret", verifier.as_str()] {
+            assert!(!shown.contains(hidden), "{shown}");
+        }
     }
 
     #[test]

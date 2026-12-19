@@ -149,6 +149,60 @@ async fn prompt_and_max_age_are_refused() {
 }
 
 #[tokio::test]
+async fn what_the_provider_does_not_do_is_refused_with_its_own_code() {
+    let h = harness().await;
+    let open = async |extra: (&str, &str)| {
+        let q = form(&[
+            ("client_id", "report-app"),
+            ("redirect_uri", REDIRECT),
+            ("scope", "openid"),
+            ("state", "s5"),
+            extra,
+        ]);
+        h.get("a.test", &format!("/auth/oidc/authorize?{q}"), &[])
+            .await
+    };
+    for (extra, code) in [
+        (
+            ("request", "eyJhbGciOiJub25lIn0.e30."),
+            "request_not_supported",
+        ),
+        (
+            ("request_uri", "https://app.example.edu/r.jwt"),
+            "request_uri_not_supported",
+        ),
+        (("response_mode", "form_post"), "invalid_request"),
+        (("response_mode", "fragment"), "invalid_request"),
+        (
+            ("claims", r#"{"id_token":{"email":null}}"#),
+            "invalid_request",
+        ),
+    ] {
+        let r = open(extra).await;
+        assert_eq!(r.status, StatusCode::FOUND, "{extra:?}");
+        let loc = r.location().unwrap();
+        assert!(loc.contains(&format!("error={code}&")), "{loc}");
+        assert!(loc.contains("state=s5"), "{loc}");
+    }
+    assert_eq!(
+        open(("response_mode", "query")).await.status,
+        StatusCode::OK
+    );
+    let d = h
+        .get("a.test", "/auth/oidc/.well-known/openid-configuration", &[])
+        .await
+        .json();
+    for flag in [
+        "request_parameter_supported",
+        "request_uri_parameter_supported",
+        "claims_parameter_supported",
+    ] {
+        assert_eq!(d[flag], json!(false), "{flag}");
+    }
+    assert_eq!(d["response_modes_supported"], json!(["query"]));
+}
+
+#[tokio::test]
 async fn unknown_client_or_redirect_gets_no_page_and_no_redirect() {
     let h = harness().await;
     for (id, uri) in [
@@ -313,7 +367,11 @@ async fn the_form_answer_needs_the_csrf_token_and_can_refuse() {
             "a.test",
             "/auth/oidc/authorize",
             form(&deny),
-            &[(USER_HEADER, "7"), ("cookie", &cookie)],
+            &[
+                (USER_HEADER, "7"),
+                ("cookie", &cookie),
+                ("origin", "https://a.test"),
+            ],
         )
         .await;
     assert_eq!(r.status, StatusCode::FOUND);
@@ -330,11 +388,64 @@ async fn the_form_answer_needs_the_csrf_token_and_can_refuse() {
             "a.test",
             "/auth/oidc/authorize",
             form(&approve),
-            &[(USER_HEADER, "7"), ("cookie", &cookie)],
+            &[
+                (USER_HEADER, "7"),
+                ("cookie", &cookie),
+                ("origin", "https://a.test"),
+            ],
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert!(r.location().unwrap().contains("code="));
+}
+
+/// A sibling subdomain can write the CSRF cookie and post the matching
+/// token. It can't change where the browser says the form came from.
+#[tokio::test]
+async fn the_form_answer_must_come_from_the_issuers_origin() {
+    let h = harness().await;
+    let body = form(&[
+        ("client_id", "report-app"),
+        ("redirect_uri", REDIRECT),
+        ("scope", "openid"),
+        ("decision", "approve"),
+        ("_csrf", "t0k3n"),
+    ]);
+    let post = async |extra: &[(&str, &str)]| {
+        let mut headers = vec![(USER_HEADER, "7"), ("cookie", "rustango_csrf=t0k3n")];
+        headers.extend(extra);
+        h.post_form("a.test", "/auth/oidc/authorize", body.clone(), &headers)
+            .await
+            .status
+    };
+    let refused: [&[(&str, &str)]; 8] = [
+        &[],
+        &[("origin", "https://evil.a.test")],
+        &[
+            ("origin", "https://evil.a.test"),
+            ("sec-fetch-site", "same-site"),
+        ],
+        &[("origin", "http://a.test")],
+        &[("origin", "https://a.test:8443")],
+        &[("origin", "null"), ("sec-fetch-site", "same-origin")],
+        &[("sec-fetch-site", "same-site")],
+        &[("sec-fetch-site", "none")],
+    ];
+    for headers in refused {
+        assert_eq!(post(headers).await, StatusCode::FORBIDDEN, "{headers:?}");
+    }
+    assert!(h.a.codes().is_empty());
+    let accepted: [&[(&str, &str)]; 3] = [
+        &[("origin", "https://a.test")],
+        &[
+            ("origin", "https://a.test"),
+            ("sec-fetch-site", "same-origin"),
+        ],
+        &[("sec-fetch-site", "same-origin")],
+    ];
+    for headers in accepted {
+        assert_eq!(post(headers).await, StatusCode::SEE_OTHER, "{headers:?}");
+    }
 }
 
 /// A JSON consent answer with these headers, for user 7.
@@ -386,6 +497,21 @@ async fn the_json_answer_needs_a_csrf_proof() {
     for headers in refused {
         let r = consent_json(&h, approve(), headers).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{headers:?}");
+    }
+    // The right token does not excuse a foreign page.
+    for foreign in [
+        ("origin", "https://evil.a.test"),
+        ("origin", "null"),
+        ("sec-fetch-site", "same-site"),
+    ] {
+        let headers = [
+            json,
+            ("x-csrf-token", "t0k3n"),
+            ("cookie", "rustango_csrf=t0k3n"),
+            foreign,
+        ];
+        let r = consent_json(&h, approve(), &headers).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{foreign:?}");
     }
     let wrong = [
         json,
@@ -854,26 +980,59 @@ async fn only_one_of_two_racing_requests_wins() {
     }
 }
 
-/// A store where the code is replayed right after this request spends it.
-struct ReplayAfterSpend {
+/// What another request does in the middle of ours.
+enum Meanwhile {
+    /// Replays the code right after it is spent.
+    Replay(rustango_oidc_provider::TokenParams, String),
+    /// Rotates the client's secret and switches it off, right after it is read.
+    RotateAndSwitchOff(std::sync::atomic::AtomicBool),
+}
+
+/// A store where something else happens right after one call.
+struct Interrupted {
     inner: rustango_oidc_provider::MemoryStore,
-    params: rustango_oidc_provider::TokenParams,
-    secret: String,
+    then: Meanwhile,
 }
 
 #[async_trait::async_trait]
-impl rustango_oidc_provider::Store for ReplayAfterSpend {
+impl rustango_oidc_provider::Store for Interrupted {
     async fn clients(&self) -> Result<Vec<rustango_oidc_provider::Client>, BoxError> {
         self.inner.clients().await
     }
     async fn client(&self, id: &str) -> Result<Option<rustango_oidc_provider::Client>, BoxError> {
-        self.inner.client(id).await
+        let read = self.inner.client(id).await?;
+        if let Meanwhile::RotateAndSwitchOff(done) = &self.then {
+            if !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                flow::rotate_secret(&self.inner, id).await.unwrap();
+                let off = ClientUpdate {
+                    active: Some(false),
+                    ..ClientUpdate::default()
+                };
+                flow::update_client(&self.inner, id, off, &settings().scopes)
+                    .await
+                    .unwrap();
+            }
+        }
+        Ok(read)
     }
     async fn insert_client(&self, c: &rustango_oidc_provider::Client) -> Result<bool, BoxError> {
         self.inner.insert_client(c).await
     }
-    async fn update_client(&self, c: &rustango_oidc_provider::Client) -> Result<bool, BoxError> {
-        self.inner.update_client(c).await
+    async fn update_client(
+        &self,
+        id: &str,
+        changes: &ClientUpdate,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, BoxError> {
+        self.inner.update_client(id, changes, at).await
+    }
+    async fn set_secret_hash(
+        &self,
+        id: &str,
+        hash: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, BoxError> {
+        self.inner.set_secret_hash(id, hash, at).await
     }
     async fn delete_client(&self, id: &str) -> Result<bool, BoxError> {
         self.inner.delete_client(id).await
@@ -894,9 +1053,10 @@ impl rustango_oidc_provider::Store for ReplayAfterSpend {
         at: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, BoxError> {
         let spent = self.inner.spend_code(h, at).await?;
-        let replay =
-            flow::redeem_code(&self.inner, &settings(), &self.params, Some(&self.secret)).await;
-        assert!(replay.is_err());
+        if let Meanwhile::Replay(params, secret) = &self.then {
+            let replay = flow::redeem_code(&self.inner, &settings(), params, Some(secret)).await;
+            assert!(replay.is_err());
+        }
         Ok(spent)
     }
     async fn purge_codes(&self, now: chrono::DateTime<chrono::Utc>) -> Result<(), BoxError> {
@@ -942,16 +1102,39 @@ async fn a_replay_during_the_exchange_still_revokes_the_token() {
             .unwrap(),
     )
     .unwrap();
-    let store = ReplayAfterSpend {
+    let store = Interrupted {
         inner: h.a.clone(),
-        params: params.clone(),
-        secret: h.secret.clone(),
+        then: Meanwhile::Replay(params.clone(), h.secret.clone()),
     };
     let redeemed = flow::redeem_code(&store, &settings(), &params, Some(&h.secret))
         .await
         .unwrap();
     let grant = h.a.grant(&redeemed.token_id).await.unwrap().unwrap();
     assert!(grant.revoked);
+}
+
+#[tokio::test]
+async fn an_update_keeps_what_another_admin_changed_meanwhile() {
+    let h = harness().await;
+    let before = h.a.client("report-app").await.unwrap().unwrap();
+    let store = Interrupted {
+        inner: h.a.clone(),
+        then: Meanwhile::RotateAndSwitchOff(false.into()),
+    };
+    let rename = ClientUpdate {
+        name: Some("Renamed".into()),
+        ..ClientUpdate::default()
+    };
+    flow::update_client(&store, "report-app", rename, &settings().scopes)
+        .await
+        .unwrap();
+    let after = h.a.client("report-app").await.unwrap().unwrap();
+    assert_eq!(after.name, "Renamed");
+    assert!(!after.active, "switched off, and stays off");
+    assert_ne!(
+        after.secret_hash, before.secret_hash,
+        "the old secret is back"
+    );
 }
 
 #[tokio::test]
@@ -1229,6 +1412,53 @@ async fn strangers_cannot_lock_out_a_client() {
         let r = h.send(token_from(ip, &good)).await;
         assert_eq!(r.status, StatusCode::OK, "{ip:?} {}", r.text);
     }
+}
+
+/// A stranger can send junk codes through a client's own callback.
+#[tokio::test]
+async fn junk_codes_do_not_block_a_confidential_client() {
+    use rustango::auth::login_throttle::{LoginLimits, LoginThrottle};
+    let limits = LoginLimits::default().with_global_limit(3);
+    let h = harness_with(
+        settings(),
+        rustango_oidc_provider::TokenThrottle::Own(LoginThrottle::new(limits)),
+    )
+    .await;
+    let redeem = async |code: &str| {
+        let fields = [
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", REDIRECT),
+            ("client_id", "report-app"),
+            ("client_secret", h.secret.as_str()),
+        ];
+        h.send(token_from([10, 0, 2, 1], &fields)).await
+    };
+    for _ in 0..12 {
+        let r = redeem("junk").await;
+        assert_eq!(
+            (r.status, r.error().as_str()),
+            (StatusCode::BAD_REQUEST, "invalid_grant")
+        );
+    }
+    let r = redeem(&h.code(&[]).await).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    // Anyone can name a public client: its bad codes still count, per address.
+    let public = async |ip: [u8; 4]| {
+        let fields = [
+            ("grant_type", "authorization_code"),
+            ("code", "junk"),
+            ("redirect_uri", REDIRECT),
+            ("client_id", "browser-app"),
+        ];
+        h.send(token_from(ip, &fields)).await.status
+    };
+    for _ in 0..12 {
+        public([10, 0, 2, 2]).await;
+    }
+    assert_eq!(public([10, 0, 2, 2]).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(public([10, 0, 2, 3]).await, StatusCode::BAD_REQUEST);
 }
 
 // Userinfo

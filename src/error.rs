@@ -9,6 +9,10 @@ pub enum ErrorCode {
     InvalidScope,
     UnsupportedGrantType,
     UnsupportedResponseType,
+    /// The `request` parameter (a signed request object).
+    RequestNotSupported,
+    /// The `request_uri` parameter.
+    RequestUriNotSupported,
     AccessDenied,
     ServerError,
 }
@@ -24,6 +28,8 @@ impl ErrorCode {
             Self::InvalidScope => "invalid_scope",
             Self::UnsupportedGrantType => "unsupported_grant_type",
             Self::UnsupportedResponseType => "unsupported_response_type",
+            Self::RequestNotSupported => "request_not_supported",
+            Self::RequestUriNotSupported => "request_uri_not_supported",
             Self::AccessDenied => "access_denied",
             Self::ServerError => "server_error",
         }

@@ -33,7 +33,9 @@ users get one more password each time. With this crate:
   a password.
 - **Your rules stay in one place.** Who may sign in, password policy,
   [MFA](docs/glossary.md#other), locking an account: all stay in your
-  rustango app. Lock a user there and every connected app loses them.
+  rustango app. Lock a user there and they can't start a new sign-in, and
+  `/userinfo` stops answering for them. An app where they are already signed
+  in keeps its own session until that session ends.
 - **Apps get only what they ask for and the user allowed:** the user sees
   a consent page ("*Report app* wants your name and email — Allow / Deny").
 - **Multi-tenant out of the box.** If your app is
@@ -156,9 +158,11 @@ Terms used above — [PKCE](docs/glossary.md#the-sign-in-flow),
 - The security rules done for you: see [docs/security.md](docs/security.md).
 
 What it does **not** do (yet): refresh tokens, logout endpoints, the
-implicit or hybrid flows, dynamic client registration, `prompt=none`,
-`prompt=login` and `max_age` (refused with an error), SAML. The access token is the id_token, and its only use is
-`/userinfo`.
+implicit or hybrid flows, dynamic client registration, SAML, or tenants
+found by a path prefix (`example.com/acme`). `prompt=none`, `prompt=login`,
+`max_age`, `request`, `request_uri`, `claims` and `response_mode` other than
+`query` are refused with an error. The access token is the id_token, and its
+only use is `/userinfo`.
 
 Status: 0.1, built on rustango 0.97.
 
@@ -198,8 +202,11 @@ is in **[docs/guide.md](docs/guide.md)**.
 
 ```sh
 cargo test --features sqlite
-# Also on MySQL: a server URL whose user may create databases.
-OIDC_TEST_MYSQL_URL=mysql://root:pw@127.0.0.1:3306 cargo test --features sqlite,mysql
+# Also on MySQL and PostgreSQL: server URLs whose user may create databases.
+# The tests make their own databases and drop them.
+OIDC_TEST_MYSQL_URL=mysql://root:pw@127.0.0.1:3306 \
+OIDC_TEST_PG_URL=postgres://postgres:pw@127.0.0.1:5432 \
+cargo test --features sqlite,mysql,postgres
 ```
 
 ## License

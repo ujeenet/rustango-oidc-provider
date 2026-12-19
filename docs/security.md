@@ -31,7 +31,8 @@ the nonce, the user and the scopes. Two simultaneous uses of one code: only
 one wins.
 
 **A replayed code revokes what it bought.** If a code is used twice, the
-token from the first use is revoked and `/userinfo` refuses it.
+token from the first use is revoked and `/userinfo` refuses it. `SqlStore`
+saves this even when the request's own transaction is rolled back.
 Why: [RFC 6749 §4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2).
 
 **Tokens.** id_tokens carry `iss`, `aud`, `sub`, `exp`, `iat`, `jti` and the
@@ -52,18 +53,24 @@ and keys. A code or token from one tenant is refused by every other.
 
 **Failed `/token` calls are throttled**, answering `429` with
 `Retry-After`, in a way strangers can't abuse. The client is checked
-first. A failed client login counts only against the caller's address.
-Bad codes count against the client, and only someone holding its secret
-can send those; for a public client they count per address as well. So
-nobody can lock out someone else's client by sending junk.
+first. A failed client login counts only against the caller's address. Bad
+codes from a public client count per client and address. Bad codes from a
+client that proved its secret are not counted: a stranger can send junk
+codes through that client's own callback address, and a limit would then
+block the client for everyone. Codes are far too long to guess. So nobody
+can lock out someone else's client by sending junk.
 
-**The consent answer needs proof it came from the consent page.** A form
-must carry rustango's double-submit CSRF token. A JSON answer must be
-exactly `application/json` and carry an `X-CSRF-Token` header matching
-that cookie, or come from the issuer's own origin (the browser's `Origin`
-header; `Sec-Fetch-Site`, when sent, must be `same-origin`). Both must say
-`decision=approve` or `deny` outright. Anything else gets `415`, `403` or
-`400`, never a code.
+**The consent answer needs proof it came from the issuer's own site.** The
+browser names the page's origin in the `Origin` header, and no page can
+fake it. It must be the issuer's origin. Without an `Origin`, the browser
+must say `Sec-Fetch-Site: same-origin`. Any other value of either header is
+refused. A form must also carry rustango's double-submit CSRF token. That
+token alone is not enough: another app on a sibling subdomain
+(`evil.example.com`) can write the cookie it is compared with. A JSON
+answer must be exactly `application/json`; a caller that sends neither
+header needs an `X-CSRF-Token` header matching the cookie. Only a clear
+`approve` gives a code. Anything else gets `415`, `403`, `400` or a
+refusal, never a code.
 
 **Reserved claims are always the provider's.** `iss`, `aud`, `exp`,
 `iat`, `nbf`, `jti`, `scope`, `sub`, `nonce`, `azp`, `auth_time` and
@@ -82,7 +89,11 @@ admin tool can't store a bad redirect URI by skipping the parser.
 
 **Unsupported requests are refused, not ignored.** `prompt=none`,
 `prompt=login` and `max_age` get `invalid_request`, so an app that asked
-for a fresh login is never silently given an old one.
+for a fresh login is never silently given an old one. `claims`, and
+`response_mode` other than `query`, get `invalid_request` too. `request`
+gets `request_not_supported` and `request_uri` gets
+`request_uri_not_supported`. Discovery says the same. Parameters the
+provider does not know are ignored, as the standard asks.
 
 ## Your job
 
@@ -91,11 +102,14 @@ for a fresh login is never silently given an old one.
 - **HTTPS** in front of the app.
 - **A real-IP layer behind a proxy**, so throttling counts each caller, not
   your proxy.
-- **Keep `RUSTANGO_SECRET_KEY` secret and stable.**
+- **Keep `RUSTANGO_SECRET_KEY` secret and stable.** If it must change, or a
+  tenant is renamed, follow the steps in
+  [the guide](guide.md#signing-key-secret).
 - **Who may register client apps.** Put your admin screen for the `flow`
   helpers behind a permission.
 - **Return `None` from `user_claims` for removed or locked users**, so their
-  tokens stop working at `/userinfo` at once.
+  tokens stop working at `/userinfo` at once. An app that already signed the
+  user in keeps its own session: the provider can't end it.
 
 ## Known limitations
 
@@ -104,12 +118,15 @@ for a fresh login is never silently given an old one.
   meant for it. There are no separate access tokens and no refresh tokens.
   Tokens are short-lived (10 minutes by default).
 - **The consent CSRF token is not tied to the session.** It is rustango's
-  double-submit cookie: it proves the answer came from a page on your own
-  site, not which signed-in session loaded it. A script already running on
+  double-submit cookie. Together with the origin check it proves the answer
+  came from a page on the issuer's own origin, not which signed-in session
+  loaded it. A script already running on
   your own origin could answer the consent page; keep untrusted content
   off that origin.
-- **No logout endpoints**, and `prompt=none`, `prompt=login`, `max_age`
-  and `auth_time` are not supported (refused, see above).
+- **No logout endpoints**, and `prompt=none`, `prompt=login` and `max_age`
+  are not supported (refused, see above). Tokens carry no `auth_time`.
+- **Tenants found by a path prefix** (`example.com/acme`) do not work with
+  `RustangoTenants`. Give each tenant its own host.
 
 ## Reporting a vulnerability
 

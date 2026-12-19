@@ -100,10 +100,82 @@ let provider = Provider::builder(
 )
 .build();
 
-let app = axum::Router::new()
-    .merge(provider.routes().into_router())
-    .merge(your_other_routes);
+let r = provider.routes();
+let oidc = Routes::join(
+    r.public,
+    r.page.layer(from_fn(read_session)),
+    r.consent.layer(from_fn(read_session)),
+    &r.authorize_path,
+);
+
+rustango::server::Builder::from_env().await?
+    .api(your_other_routes)
+    .auth_routes(oidc)
+    // ...the rest of your server
 ```
+
+`read_session` tells the provider who is signed in. rustango keeps the
+user in a session cookie, but the crate looks for an `AuthenticatedUser`
+on the request. This small layer puts it there:
+
+```rust,ignore
+use axum::{extract::Request, middleware::{from_fn, Next}, response::Response};
+use rustango::auth::AuthenticatedUser;
+use rustango::tenancy::extractors::SessionUser;
+use rustango_oidc_provider::Routes;
+
+// It reads the session. It turns nobody away.
+async fn read_session(SessionUser(user): SessionUser, mut req: Request, next: Next) -> Response {
+    if let Some(Ok(user)) = user.as_ref().map(AuthenticatedUser::of) {
+        req.extensions_mut().insert(user);
+    }
+    next.run(req).await
+}
+```
+
+Put the layer on **both** the page and the consent answer:
+
+- Without it on the page, the page never sees that the user is signed in.
+  It sends the user to the login page, again and again.
+- Do not use a layer that *requires* a login on the page (`require_auth`).
+  It answers `401`, so the user never reaches your login page.
+- Leave `r.public` alone. Client apps call it, and they have no session.
+
+If your users sign in another way, write the same kind of layer for it, or
+implement `Accounts::signed_in`.
+
+### Use `.auth_routes(...)`, not `.api(...)`
+
+rustango can run every write request in one database transaction
+(`atomic_requests`). A request that answers with an error is then rolled
+back. The provider must not be undone like that: when a code is used twice,
+`/token` answers `400`, and it also revokes the token.
+
+`.auth_routes(...)` of rustango's `server::Builder` mounts routes next to
+your own, but outside that transaction. Call it once: a second call
+replaces the first. If you also mount `JwtAuth::router()` there, merge the
+two routers first.
+
+Other ways to start a server (`manage::Cli`, `AppBuilder`) have no
+`.auth_routes(...)`. There, merge the provider's router into `.api(...)`.
+
+With `SqlStore` the revocation is saved even if you mount the routes inside
+the transaction. Your own `Store` must take care of it itself: see
+`Store::revoke_grant`.
+
+### If your app checks CSRF on every request
+
+`/token` is called by other servers. They have no CSRF cookie, so rustango's
+CSRF layer (`Cli::with_csrf`, or `csrf::layer()` around your whole app)
+answers them with `403`. Exempt these two paths, and only these:
+
+```rust,ignore
+CsrfConfig::default()
+    .exempt_path("/oidc/token")
+    .exempt_path("/oidc/userinfo")
+```
+
+### What is mounted
 
 This mounts, under `/oidc`:
 
@@ -115,14 +187,6 @@ This mounts, under `/oidc`:
 | `/authorize` (POST) | the consent page | the user's Allow / Deny |
 | `/token` | client apps, server to server | trades a code for an *id_token* |
 | `/userinfo` | client apps | the user's allowed claims |
-
-If your auth middleware must not wrap the whole router, wrap only the
-consent answer:
-
-```rust,ignore
-let r = provider.routes();
-let app = Routes::join(r.public, r.page, my_auth_layer(r.consent), &r.authorize_path);
-```
 
 ### The issuer address
 
@@ -137,14 +201,18 @@ The crate finds each tenant's issuer in this order:
 1. what your `RustangoTenants::issuer(|org| ...)` hook returns for the
    tenant: the whole origin, such as `https://acme.example.com`, with no
    trailing `/`;
-2. else the tenant's fixed `host_pattern` (and path prefix) from rustango's
-   tenancy, if it has no `*` in it;
+2. else the tenant's fixed `host_pattern` from rustango's tenancy, if it
+   has no `*` in it;
 3. else nothing: that tenant's provider answers `500` and logs
    "the tenant has no issuer".
 
-Use the hook when tenants are found by a wildcard host (`*.example.com`),
-a port or a path. The issuer must be the same origin the consent page is
-served from, because the consent page's answer is checked against it.
+Use the hook when tenants are found by a wildcard host (`*.example.com`) or
+a port. The issuer must be the same origin the consent page is served from:
+same scheme, host and port. The answer of the consent page is checked
+against it, so with a wrong issuer nobody can press Allow (`403`).
+
+**Not supported in 0.1:** tenants found by a path prefix, such as
+`https://example.com/acme`. Give each tenant its own host.
 
 The endpoints live under the issuer plus the prefix, for example
 `https://acme.example.com/oidc/token`. Discovery is served both at
@@ -161,9 +229,38 @@ so each caller is counted by its own address, not the proxy's
 ### Signing key secret
 
 Private signing keys are stored encrypted (*sealed*) with the app's
-`RUSTANGO_SECRET_KEY`. Keep that secret stable: if it changes, existing
-keys can't be opened and the crate makes new ones (already-issued tokens
-then stop verifying).
+`RUSTANGO_SECRET_KEY`. Keep that secret stable. If it changes, the old keys
+can't be opened. `/token` then answers `500`, and the log says which tenant
+and what to do. The crate does not make new keys by itself: one server with
+a wrong secret would replace everyone's keys again and again. No code is
+lost meanwhile; a code still works until it expires.
+
+To change the secret:
+
+1. Set `RUSTANGO_SECRET_KEY` to the new value and
+   `RUSTANGO_SECRET_KEY_PREVIOUS` to the old one. Restart. Old keys open
+   again.
+2. Call `Provider::rotate_keys` once for each tenant. It makes a new key,
+   sealed with the new secret.
+3. Remove `RUSTANGO_SECRET_KEY_PREVIOUS` and restart.
+
+If the old secret is lost, skip step 1 and call `Provider::rotate_keys` for
+each tenant. Tokens that were already issued keep working either way: the
+old *public* key stays published until they expire.
+
+```rust,ignore
+provider.rotate_keys(&Tenant {
+    id: org.slug.clone(),
+    issuer: "https://acme.example.com".into(),
+    store: Arc::new(SqlStore::new(tenant_pool)),
+    extensions: Default::default(),
+}).await?;
+```
+
+**Renaming a tenant.** With `RustangoTenants` the tenant's slug is sealed
+into its key. After a rename the old key does not open, so call
+`Provider::rotate_keys` for the tenant under its new slug. If the issuer
+changes too, every client app of that tenant needs the new issuer address.
 
 ### Your own consent page
 
@@ -173,13 +270,19 @@ answer with `POST` to the `action` it is given, in one of two ways:
 
 - **a form** (`application/x-www-form-urlencoded`) with the fields it was
   given, `_csrf` set to `csrf_token`, and `decision=approve` or `deny`.
-  The provider answers with a redirect;
+  The browser must also say that the form came from the issuer's own
+  origin. It does that by itself (the `Origin` header). The provider
+  answers with a redirect;
 - **JSON** (exactly `application/json`) with the same fields and
-  `"decision": "approve"` or `"deny"`, plus either an `X-CSRF-Token:
-  <csrf_token>` header or a request from the issuer's own origin (a
-  same-origin `fetch` sends `Origin` itself). The provider answers with
+  `"decision": "approve"` or `"deny"`, from a page on the issuer's own
+  origin (a same-origin `fetch` sends `Origin` itself). A caller that sends
+  no `Origin` needs an `X-CSRF-Token: <csrf_token>` header instead. The
+  provider answers with
   `{code, state, redirect_uri}` or `{error, state, redirect_uri}`, and the
   page sends the browser to `redirect_uri`.
+
+Do not serve the page with `Referrer-Policy: no-referrer`. Browsers then
+send `Origin: null`, and the answer is refused.
 
 Any other content type gets `415`; a missing CSRF proof gets `403`. The
 provider makes every consent page unframeable, yours included.
@@ -254,8 +357,9 @@ browser — you should see JSON with your issuer and endpoint addresses.
 ## 8. Tenancy
 
 With rustango tenancy, `RustangoTenants` finds the tenant of each request
-the same way rustango does, and uses that tenant's database for the four
-tables. Each tenant:
+by its host or port, the same way rustango does, and uses that tenant's
+database for the four tables. Tenants found by a path prefix are not
+supported in 0.1. Each tenant:
 
 - is its own issuer, with its own discovery document and keys;
 - has its own registered client apps;
@@ -297,11 +401,14 @@ Turn it on in `[dev-dependencies]` only. Its helpers trust a test header
 | "redirect_uri mismatch" error page | the app's callback URL isn't *exactly* one of the registered ones (scheme, host, port, path, trailing slash) |
 | `invalid_client` at `/token` | wrong client ID or secret, or a public client sent a secret |
 | `invalid_grant` at `/token` | the code expired (10 min), was already used, or the PKCE verifier doesn't match |
-| `429` at `/token` | too many failed calls from that address; wait for `Retry-After` |
+| `429` at `/token` | too many failed client logins (or, for a public client, bad codes) from that address; wait for `Retry-After` |
+| `500` at `/token`, "does not open" in the log | `RUSTANGO_SECRET_KEY` changed or the tenant was renamed: see "Signing key secret" |
+| `403` at `/token` | a CSRF layer wraps it: exempt the path |
+| the browser loops between `/authorize` and the login page | the page does not see the session: put `read_session` on `r.page` too |
 | token signature fails in the app | the app cached an old JWKS; keys rotate every 90 days by default |
 | `/userinfo` gives 401 | token expired, the user was removed, or the code was replayed (which revokes it) |
 | `500` "not configured for this tenant" | the tenant has no issuer: set `RustangoTenants::issuer`, or give the tenant a fixed `host_pattern` |
 | `415` from the consent answer | a custom page posted something other than a form or exactly `application/json` |
-| `403` from the consent answer | JSON answer with no `X-CSRF-Token` and not from the issuer's origin (often: the issuer doesn't match the page's address) |
-| `invalid_request` "not supported" | the app sent `prompt=none`, `prompt=login` or `max_age`; turn those off in the app |
+| `403` from the consent answer | the answer did not come from the issuer's origin (often: the issuer doesn't match the page's address, or the page has `Referrer-Policy: no-referrer`), or the CSRF token is missing |
+| "not supported" errors at `/authorize` | the app sent `prompt=none`, `prompt=login`, `max_age`, `request`, `request_uri`, `claims` or a `response_mode` other than `query`; turn those off in the app |
 | `ClientError::Invalid` when creating a client | a bad client ID, name, redirect URI or scope; the error says which |

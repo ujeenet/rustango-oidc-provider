@@ -48,7 +48,7 @@ tower = { version = "0.5", features = ["util"] }
 [dev-dependencies]
 # The crate's own tests use its `testing` helpers.
 rustango-oidc-provider = { path = ".", features = ["testing"] }
-rustango = { version = "0.97.0", default-features = false, features = ["sqlite"] }
+rustango = { version = "0.97.0", default-features = false, features = ["sqlite", "testkit"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 # RSA key generation is slow without optimisation.

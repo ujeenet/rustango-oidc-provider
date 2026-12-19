@@ -17,7 +17,9 @@ use crate::consent::ConsentContext;
 use crate::error::{ErrorCode, Failure, OidcError};
 use crate::flow;
 use crate::provider::{Provider, Tenant};
-use crate::types::{AuthorizeParams, TokenParams, OPENID, S256};
+use crate::types::{
+    AuthorizeParams, TokenParams, OPENID, RESPONSE_MODE_QUERY, RESPONSE_TYPE_CODE, S256,
+};
 
 /// Largest request body read.
 const BODY_MAX: usize = 64 * 1024;
@@ -217,13 +219,18 @@ async fn discovery(State(p): State<Provider>, req: Request) -> Response {
         "token_endpoint": at("/token"),
         "userinfo_endpoint": at("/userinfo"),
         "jwks_uri": at("/.well-known/jwks.json"),
-        "response_types_supported": ["code"],
+        "response_types_supported": [RESPONSE_TYPE_CODE],
+        "response_modes_supported": [RESPONSE_MODE_QUERY],
         "grant_types_supported": ["authorization_code"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": [s.algorithm.name()],
         "scopes_supported": s.scopes,
         "claims_supported": claims,
         "code_challenge_methods_supported": [S256],
+        // `request_uri` counts as supported unless discovery says otherwise.
+        "request_uri_parameter_supported": false,
+        "request_parameter_supported": false,
+        "claims_parameter_supported": false,
         "token_endpoint_auth_methods_supported": [
             "client_secret_basic",
             "client_secret_post",
@@ -383,22 +390,60 @@ fn origin_of(url: &str) -> Option<String> {
         .filter(|o| o != "null")
 }
 
-/// A JSON answer must come from the provider's own page: an `X-CSRF-Token`
-/// header equal to rustango's CSRF cookie, or a same-origin browser request.
-fn json_csrf_ok(headers: &HeaderMap, issuer: &str) -> bool {
-    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let token = text("x-csrf-token");
-    let expected = cookie(headers, rustango::forms::csrf::CSRF_COOKIE);
-    if let (Some(t), Some(c)) = (token, expected.as_deref()) {
-        if !c.is_empty() && same(t, c) {
-            return true;
-        }
+/// Where the browser says a request came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// A page on the issuer's own origin.
+    Issuer,
+    /// Any other page, a sibling subdomain included.
+    Foreign,
+    /// The caller sent neither header: not a browser, or a very old one.
+    Unsaid,
+}
+
+/// `Origin` and `Sec-Fetch-Site`, which no page can set itself. The CSRF
+/// cookie alone proves little: a sibling subdomain can write it.
+fn source_of(headers: &HeaderMap, issuer: &str) -> Source {
+    let site = headers.get("sec-fetch-site");
+    if site.is_some_and(|s| s != "same-origin") {
+        return Source::Foreign;
     }
-    let Some(origin) = text("origin").and_then(origin_of) else {
-        return false;
-    };
-    let same_site = text("sec-fetch-site").is_none_or(|s| s == "same-origin");
-    same_site && origin_of(issuer).is_some_and(|o| o == origin)
+    match headers.get(header::ORIGIN) {
+        Some(sent) => {
+            let sent = sent.to_str().ok().and_then(origin_of);
+            if sent.is_some() && sent == origin_of(issuer) {
+                Source::Issuer
+            } else {
+                Source::Foreign
+            }
+        }
+        None if site.is_some() => Source::Issuer,
+        None => Source::Unsaid,
+    }
+}
+
+/// Whether `sent` is the token in rustango's CSRF cookie.
+fn csrf_token_ok(headers: &HeaderMap, sent: Option<&str>) -> bool {
+    let expected = cookie(headers, rustango::forms::csrf::CSRF_COOKIE);
+    matches!((sent, expected), (Some(s), Some(c)) if !c.is_empty() && same(s, &c))
+}
+
+/// A JSON answer must come from the issuer's origin. A caller that does not
+/// say where it is from needs the `X-CSRF-Token` header, which another
+/// origin can't send without a preflight.
+fn json_csrf_ok(headers: &HeaderMap, issuer: &str) -> bool {
+    let token = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
+    match source_of(headers, issuer) {
+        Source::Issuer => true,
+        Source::Foreign => false,
+        Source::Unsaid => csrf_token_ok(headers, token),
+    }
+}
+
+/// A form needs both: the token, and the issuer's origin. Any page can post
+/// a form, so the token alone is not enough.
+fn form_csrf_ok(headers: &HeaderMap, issuer: &str, token: Option<&str>) -> bool {
+    source_of(headers, issuer) == Source::Issuer && csrf_token_ok(headers, token)
 }
 
 /// Issue a code for the signed-in user, once the request checks out.
@@ -528,14 +573,10 @@ async fn consent_form(
         Ok(f) => f,
         Err(e) => return plain(StatusCode::BAD_REQUEST, &e.description),
     };
-    // Double-submit: the form's token must match rustango's CSRF cookie.
-    let sent = fields
-        .remove(rustango::forms::csrf::CSRF_FORM_FIELD)
-        .and_then(|v| v.as_str().map(str::to_owned));
-    let expected = cookie(&parts.headers, rustango::forms::csrf::CSRF_COOKIE);
-    match (sent, expected) {
-        (Some(s), Some(c)) if !c.is_empty() && same(&s, &c) => {}
-        _ => return plain(StatusCode::FORBIDDEN, "CSRF check failed"),
+    let token = fields.remove(rustango::forms::csrf::CSRF_FORM_FIELD);
+    let token = token.as_ref().and_then(Value::as_str);
+    if !form_csrf_ok(&parts.headers, &tenant.issuer, token) {
+        return plain(StatusCode::FORBIDDEN, "CSRF check failed");
     }
     let decision = fields
         .remove("decision")
@@ -721,20 +762,15 @@ async fn token(State(p): State<Provider>, req: Request) -> Response {
         }
         Err(Failure::Internal(e)) => return no_store(server_error(&e)),
     };
-    // Bad codes count against the client. Anyone can name a public
-    // client, so its failures count per address as well.
-    let attempt = match throttle {
+    // Anyone can name a public client, so its bad codes count, per address.
+    // A confidential client proved its secret: its bad codes may come from a
+    // stranger at its callback, and must not block it.
+    let attempt = match throttle.filter(|_| client.is_public) {
         None => None,
         Some(t) => {
             let id = &client.client_id;
-            let (scope, ip) = if client.is_public {
-                let key = format!("oidc-token/{}/client/{id}/ip/{ip_key}", tenant.id);
-                (LoginScope::Sso(key), ip)
-            } else {
-                let key = format!("oidc-token/{}/client/{id}", tenant.id);
-                (LoginScope::Sso(key), ClientIp::default())
-            };
-            match t.begin(&scope, &ip, id).await {
+            let key = format!("oidc-token/{}/client/{id}/ip/{ip_key}", tenant.id);
+            match t.begin(&LoginScope::Sso(key), &ip, id).await {
                 Ok(a) => Some(a),
                 Err(r) => return throttled(r),
             }
@@ -762,7 +798,12 @@ async fn issue_tokens(
 ) -> Result<Value, Failure> {
     let store = tenant.store.as_ref();
     let s = &p.0.settings;
-    let redeemed = flow::redeem_for(store, s, client, &r.params).await?;
+    let code = flow::check_code(store, client, &r.params).await?;
+    // Opened before the code is spent: a key that does not open must not cost
+    // the user the sign-in.
+    let key =
+        crate::keys::signing_key(store, p.0.sealer.as_ref(), &tenant.id, &s.key_policy()).await?;
+    let redeemed = code.spend(store, s).await?;
     let gone = || {
         Failure::from(OidcError::new(
             ErrorCode::InvalidGrant,
@@ -774,8 +815,6 @@ async fn issue_tokens(
             .claims(tenant, s, &redeemed.subject, &redeemed.scopes)
             .await?
             .ok_or_else(gone)?;
-    let key =
-        crate::keys::signing_key(store, p.0.sealer.as_ref(), &tenant.id, &s.key_policy()).await?;
     let now = chrono::Utc::now();
     let lifetime = s.token_lifetime.as_secs();
     let mut claims = Claims::empty();
