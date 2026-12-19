@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 — 2026-12-19
 
 - First version: authorization code flow with S256 PKCE, discovery, JWKS,
   `/token` and `/userinfo`, per tenant.
