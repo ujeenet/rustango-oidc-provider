@@ -18,7 +18,7 @@ Status: 0.1, not on crates.io. It depends on rustango from git (tag `v0.97.0`).
 
 ```toml
 [dependencies]
-rustango-oidc-provider = { git = "<this repo>", features = ["postgres"] }
+rustango-oidc-provider = { version = "0.1", features = ["postgres"] }
 ```
 
 Pick the database feature your app uses: `postgres`, `mysql` or `sqlite`.

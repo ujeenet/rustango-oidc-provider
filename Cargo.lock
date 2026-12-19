@@ -1656,7 +1656,8 @@ dependencies = [
 [[package]]
 name = "rustango"
 version = "0.97.0"
-source = "git+https://github.com/ujeenet/rustango?tag=v0.97.0#5d6250ae82ef9208d5926c7f3a7a30cb33aff194"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6129a3d8bd6e6ca1279fe59dd62ce76e258a4400a37c7bc43b94401fc3ffe55"
 dependencies = [
  "argon2",
  "async-stream",
@@ -1715,7 +1716,8 @@ dependencies = [
 [[package]]
 name = "rustango-macros"
 version = "0.97.0"
-source = "git+https://github.com/ujeenet/rustango?tag=v0.97.0#5d6250ae82ef9208d5926c7f3a7a30cb33aff194"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "687312f04fcac19394d96f12a9a65f3b15e8ca6b74248a7e548037a1427a0228"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
