@@ -53,7 +53,8 @@ pub trait KeySealer: Send + Sync {
 
 /// The default sealer: rustango's `EncryptedString` (XChaCha20-Poly1305 under
 /// a key derived from `RUSTANGO_SECRET_KEY`). The tenant id is sealed with
-/// the key, so a row copied to another tenant does not open there.
+/// the key, so a row copied to another tenant does not open there. A renamed
+/// tenant needs [`crate::Provider::rotate_keys`] for the same reason.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SecretKeySealer;
 
@@ -232,7 +233,8 @@ pub async fn rotate(
 /// algorithm, made (or replaced, when too old) as needed.
 ///
 /// # Errors
-/// As [`rotate`], or a key that does not open.
+/// As [`rotate`], or a key that does not open. It is never replaced then:
+/// a replica with a wrong secret would keep rotating everyone's key.
 pub async fn signing_key(
     store: &dyn Store,
     sealer: &dyn KeySealer,
@@ -252,7 +254,14 @@ pub async fn signing_key(
         Some(k) => k,
         None => rotate(store, sealer, tenant, policy).await?,
     };
-    let pem = sealer.open(tenant, &key.sealed_private)?;
+    let pem = sealer.open(tenant, &key.sealed_private).map_err(|e| {
+        format!(
+            "signing key {} of tenant {tenant} does not open: {e}. If RUSTANGO_SECRET_KEY changed, \
+             set the old value as RUSTANGO_SECRET_KEY_PREVIOUS. If the old value is lost, or the \
+             tenant was renamed, call Provider::rotate_keys for this tenant",
+            key.kid
+        )
+    })?;
     Ok(PrivateKey::from_pem(&pem)?.kid(key.kid))
 }
 

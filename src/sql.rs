@@ -9,10 +9,11 @@
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone as _, Utc};
 use rustango::core::SqlValue;
-use rustango::sql::{raw_execute_pool, raw_query_pool, Pool};
+use rustango::sql::{outside_atomic, raw_execute_pool, raw_query_pool, Pool};
 
 use crate::error::BoxError;
 use crate::store::{Client, Code, Grant, NewCode, SigningKey, Store};
+use crate::types::ClientUpdate;
 
 /// The default table prefix.
 pub const DEFAULT_PREFIX: &str = "oidc_provider_";
@@ -250,6 +251,30 @@ impl SqlStore {
     fn mark(&self, i: usize) -> String {
         self.pool.dialect().placeholder(i)
     }
+
+    /// Write these columns of one client; `false` when there is none.
+    async fn set_on_client(
+        &self,
+        client_id: &str,
+        set: Vec<(&str, SqlValue)>,
+    ) -> Result<bool, BoxError> {
+        let (columns, mut binds): (Vec<_>, Vec<_>) = set.into_iter().unzip();
+        let assignments: Vec<String> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, column)| format!("{column} = {}", self.mark(i + 1)))
+            .collect();
+        let sql = format!(
+            "UPDATE {} SET {} WHERE client_id = {}",
+            self.t("clients"),
+            assignments.join(", "),
+            self.mark(assignments.len() + 1)
+        );
+        binds.push(text(client_id));
+        raw_execute_pool(&sql, binds, &self.pool).await?;
+        // MySQL counts only changed rows, so the count can't tell.
+        Ok(self.client(client_id).await?.is_some())
+    }
 }
 
 #[async_trait]
@@ -302,31 +327,36 @@ impl Store for SqlStore {
         }
     }
 
-    async fn update_client(&self, c: &Client) -> Result<bool, BoxError> {
-        let m = |i| self.mark(i);
-        let sql = format!(
-            "UPDATE {} SET name = {}, secret_hash = {}, redirect_uris = {}, allowed_scopes = {}, \
-             active = {}, updated_at = {} WHERE client_id = {}",
-            self.t("clients"),
-            m(1),
-            m(2),
-            m(3),
-            m(4),
-            m(5),
-            m(6),
-            m(7)
-        );
-        let binds = vec![
-            text(&c.name),
-            opt_text(c.secret_hash.as_deref()),
-            list(&c.redirect_uris),
-            list(&c.allowed_scopes),
-            flag(c.active),
-            ts(c.updated_at),
-            text(&c.client_id),
-        ];
-        raw_execute_pool(&sql, binds, &self.pool).await?;
-        Ok(self.client(&c.client_id).await?.is_some())
+    async fn update_client(
+        &self,
+        client_id: &str,
+        changes: &ClientUpdate,
+        at: DateTime<Utc>,
+    ) -> Result<bool, BoxError> {
+        let mut set = vec![("updated_at", ts(at))];
+        if let Some(name) = &changes.name {
+            set.push(("name", text(name)));
+        }
+        if let Some(uris) = &changes.redirect_uris {
+            set.push(("redirect_uris", list(uris)));
+        }
+        if let Some(scopes) = &changes.allowed_scopes {
+            set.push(("allowed_scopes", list(scopes)));
+        }
+        if let Some(active) = changes.active {
+            set.push(("active", flag(active)));
+        }
+        self.set_on_client(client_id, set).await
+    }
+
+    async fn set_secret_hash(
+        &self,
+        client_id: &str,
+        hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<bool, BoxError> {
+        let set = vec![("secret_hash", text(hash)), ("updated_at", ts(at))];
+        self.set_on_client(client_id, set).await
     }
 
     async fn delete_client(&self, client_id: &str) -> Result<bool, BoxError> {
@@ -424,11 +454,15 @@ impl Store for SqlStore {
             self.mark(1),
             self.mark(2)
         );
-        let n = raw_execute_pool(&sql, vec![text(code_hash), text(client_id)], &self.pool).await?;
-        if n > 0 {
+        let (pool, binds) = (self.pool.clone(), vec![text(code_hash), text(client_id)]);
+        // The replay is answered 400, and under `atomic_requests` that rolls
+        // the request back: the revocation commits on its own.
+        let n = outside_atomic(async move { raw_execute_pool(&sql, binds, &pool).await }).await?;
+        if n.is_some_and(|n| n > 0) {
             return Ok(true);
         }
-        // MySQL counts only changed rows: an already revoked grant reads 0.
+        // Queued behind the request's transaction, or (MySQL counts only
+        // changed rows) already revoked: look.
         let check = format!(
             "SELECT token_id FROM {} WHERE code_hash = {} AND client_id = {}",
             self.t("grants"),

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 — 2026-12-19
 
 - First version: authorization code flow with S256 PKCE, discovery, JWKS,
   `/token` and `/userinfo`, per tenant.
@@ -16,16 +16,21 @@
 ### Security hardening
 
 - The JSON consent answer needs `Content-Type: application/json` (other
-  types get `415`), an explicit `decision` (`approve` or `deny`), and an
-  `X-CSRF-Token` header matching rustango's CSRF cookie or a same-origin
-  `Origin`. Before, any non-form body was read as JSON and approved.
+  types get `415`), an explicit `decision` (`approve` or `deny`), and the
+  issuer's `Origin`. A caller that sends no `Origin` needs an `X-CSRF-Token`
+  header matching rustango's CSRF cookie. Before, any non-form body was read
+  as JSON and approved.
+- The form consent answer needs the issuer's `Origin` too (or
+  `Sec-Fetch-Site: same-origin`), not only the CSRF token: a sibling
+  subdomain can write the cookie the token is compared with.
 - A user's claims can no longer replace the reserved claims (`iss aud exp
   iat nbf jti scope sub nonce azp auth_time at_hash`), in the id_token or
   in `/userinfo`. `Settings::scope_claims` ignores reserved names.
 - `/token` authenticates the client before the throttle. Failed client
-  logins count only against the caller's address; bad codes against the
-  client (and the address, for public clients). Strangers can no longer
-  block every client of a tenant.
+  logins count only against the caller's address; bad codes of a public
+  client against the client and the address. Bad codes of a client that
+  proved its secret are not counted: strangers can send them through its
+  callback, and could block it.
 - `RustangoTenants` never takes the issuer from the request's `Host`. It
   uses the new `RustangoTenants::issuer` hook, else a fixed
   `host_pattern`; with neither, a `500` and a logged error. Discovery
@@ -35,13 +40,24 @@
   `ClientCreate::parse` and `ClientUpdate::parse`.
 - The grant is stored before the code is spent, so a replay at any moment
   revokes the token. A code used by two racing requests revokes both.
+- With `SqlStore`, a replay revokes the token even under rustango's
+  `atomic_requests`, which rolls back a request that answers `400`.
+- The signing key is opened before the code is spent. A key that does not
+  open (a changed `RUSTANGO_SECRET_KEY`, a renamed tenant) costs no code, and
+  the log says what to do.
+- `flow::update_client` writes only the fields that were sent, so it can't
+  undo a secret rotation or a switch-off made at the same time.
+- `TokenParams` no longer shows the code, the secret and the verifier in
+  `Debug` output.
 - `/userinfo` answers carry `Cache-Control: no-store`.
 - Every `GET /authorize` answer, custom consent pages included, sends
   `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`.
 - `SqlStore::ddl` keeps only letters, digits and `_` of the prefix, as
   `SqlStore::with_prefix` does.
-- `prompt` (other than `consent`) and `max_age` are refused with
-  `invalid_request`.
+- `prompt` (other than `consent`), `max_age`, `claims` and `response_mode`
+  (other than `query`) are refused with `invalid_request`, `request` with
+  `request_not_supported` and `request_uri` with `request_uri_not_supported`.
+  Discovery says they are not supported.
 
 ### API changes
 
@@ -54,13 +70,17 @@
 - `ClientError::Invalid(Problem)` is new.
 - `flow::redeem_code(store, settings, params, secret)` takes the settings.
   `Redeemed` has `token_id` and `expires_at`; the grant is already stored.
-- New: `flow::authenticate`, `flow::check_grant_type`, `flow::redeem_for`,
-  `flow::check_unsupported`,
+- `Store::update_client` takes the client id, the changes and the time, and
+  writes only those changes. `Store::set_secret_hash` is new.
+- `ErrorCode::RequestNotSupported` and `ErrorCode::RequestUriNotSupported`
+  are new.
+- New: `flow::authenticate`, `flow::check_grant_type`, `flow::check_code`
+  (then `CheckedCode::spend`), `flow::check_unsupported`,
   `ClientCreate::check`, `ClientUpdate::check`,
   `settings::RESERVED_CLAIMS`, `settings::is_reserved_claim`.
-- A JSON consent page must send `"decision": "approve"` and either an
-  `X-CSRF-Token` header (the `csrf_token` in `ConsentContext`) or come
-  from the issuer's origin.
+- A JSON consent page must send `"decision": "approve"` and come from the
+  issuer's origin. Without an `Origin` header it needs `X-CSRF-Token` (the
+  `csrf_token` in `ConsentContext`).
 
 ### Known limitations
 
@@ -69,5 +89,6 @@
   there are no separate access tokens or refresh tokens yet.
 - `prompt=none`, `prompt=login`, `max_age` and `auth_time` are not
   supported.
+- Tenants found by a path prefix do not work with `RustangoTenants`.
 - The consent page's CSRF token is rustango's double-submit cookie, not
   bound to the signed-in session.

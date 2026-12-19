@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use crate::error::BoxError;
+use crate::types::ClientUpdate;
 
 /// An app allowed to sign users in. Only registered clients get codes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,8 +130,21 @@ pub trait Store: Send + Sync {
     async fn client(&self, client_id: &str) -> Result<Option<Client>, BoxError>;
     /// Add a client; `false` when the id is taken.
     async fn insert_client(&self, client: &Client) -> Result<bool, BoxError>;
-    /// Save a changed client; `false` when it is gone.
-    async fn update_client(&self, client: &Client) -> Result<bool, BoxError>;
+    /// Write the fields `changes` sets, and no others: another admin may be
+    /// changing the rest. `false` when the client is gone.
+    async fn update_client(
+        &self,
+        client_id: &str,
+        changes: &ClientUpdate,
+        at: DateTime<Utc>,
+    ) -> Result<bool, BoxError>;
+    /// Replace the secret's hash only; `false` when the client is gone.
+    async fn set_secret_hash(
+        &self,
+        client_id: &str,
+        hash: &str,
+        at: DateTime<Utc>,
+    ) -> Result<bool, BoxError>;
     /// Remove a client and its codes; `false` when there was none.
     async fn delete_client(&self, client_id: &str) -> Result<bool, BoxError>;
 
@@ -144,6 +158,8 @@ pub trait Store: Send + Sync {
 
     async fn insert_grant(&self, grant: &Grant) -> Result<(), BoxError>;
     /// Revoke the token this client got for this code; `true` when there was one.
+    /// The request answers 400 next, so the write must survive a rollback of
+    /// the request's transaction (see `rustango::sql::outside_atomic`).
     async fn revoke_grant(&self, code_hash: &str, client_id: &str) -> Result<bool, BoxError>;
     /// The grant behind a token, if it is still kept.
     async fn grant(&self, token_id: &str) -> Result<Option<Grant>, BoxError>;

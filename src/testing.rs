@@ -448,8 +448,21 @@ impl crate::Store for Racing {
     async fn insert_client(&self, c: &crate::Client) -> Result<bool, crate::BoxError> {
         self.0.insert_client(c).await
     }
-    async fn update_client(&self, c: &crate::Client) -> Result<bool, crate::BoxError> {
-        self.0.update_client(c).await
+    async fn update_client(
+        &self,
+        id: &str,
+        changes: &crate::ClientUpdate,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, crate::BoxError> {
+        self.0.update_client(id, changes, at).await
+    }
+    async fn set_secret_hash(
+        &self,
+        id: &str,
+        hash: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, crate::BoxError> {
+        self.0.set_secret_hash(id, hash, at).await
     }
     async fn delete_client(&self, id: &str) -> Result<bool, crate::BoxError> {
         self.0.delete_client(id).await

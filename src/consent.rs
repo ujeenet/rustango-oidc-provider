@@ -29,11 +29,14 @@ pub struct ConsentContext<'a> {
 ///
 /// A page answers with `POST {action}` in one of two ways:
 /// - a form (`application/x-www-form-urlencoded`): the checked fields,
-///   `_csrf`, and `decision=approve` or `deny`. Answered with a redirect.
+///   `_csrf`, and `decision=approve` or `deny`. The browser must say the
+///   form came from the issuer's origin, so don't serve the page with
+///   `Referrer-Policy: no-referrer` (browsers then send `Origin: null`).
+///   Answered with a redirect.
 /// - JSON (`application/json`), from a page that signs in on its own: the
-///   checked fields and `"decision": "approve"` or `"deny"`. It must send
-///   `X-CSRF-Token: {csrf_token}`, or come from the issuer's own origin
-///   (the browser's `Origin` header). Answered with
+///   checked fields and `"decision": "approve"` or `"deny"`. It must come
+///   from the issuer's own origin (the browser's `Origin` header); a caller
+///   that sends no `Origin` needs `X-CSRF-Token: {csrf_token}`. Answered with
 ///   `{code, state, redirect_uri}`, or `{error, state, redirect_uri}`.
 ///
 /// Any other content type gets `415`.
