@@ -304,6 +304,23 @@ impl ClientCreate {
     }
 }
 
+impl ClientCreate {
+    /// Run the checks of [`ClientCreate::parse`] on a value built in code.
+    ///
+    /// # Errors
+    /// The first problem found.
+    pub fn check(&self, supported_scopes: &[String]) -> Result<Self, Problem> {
+        let body = serde_json::json!({
+            "client_id": self.client_id,
+            "name": self.name,
+            "redirect_uris": self.redirect_uris,
+            "allowed_scopes": self.allowed_scopes,
+            "is_public": self.is_public,
+        });
+        Self::parse(&body, supported_scopes)
+    }
+}
+
 /// What an admin may change. Whether a client is public is fixed at creation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientUpdate {
@@ -342,6 +359,29 @@ impl ClientUpdate {
                 Some(_) => bool_field(m, "active")?,
             },
         })
+    }
+}
+
+impl ClientUpdate {
+    /// Run the checks of [`ClientUpdate::parse`] on a value built in code.
+    ///
+    /// # Errors
+    /// The first problem found.
+    pub fn check(&self, supported_scopes: &[String]) -> Result<Self, Problem> {
+        let mut body = Map::new();
+        if let Some(v) = &self.name {
+            body.insert("name".into(), Value::from(v.as_str()));
+        }
+        if let Some(v) = &self.redirect_uris {
+            body.insert("redirect_uris".into(), Value::from(v.clone()));
+        }
+        if let Some(v) = &self.allowed_scopes {
+            body.insert("allowed_scopes".into(), Value::from(v.clone()));
+        }
+        if let Some(v) = self.active {
+            body.insert("active".into(), Value::Bool(v));
+        }
+        Self::parse(&Value::Object(body), supported_scopes)
     }
 }
 

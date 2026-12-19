@@ -151,6 +151,7 @@ pub async fn harness_custom(
                 &settings.scopes,
             )
             .unwrap(),
+            &settings.scopes,
             None,
         )
         .await
@@ -170,6 +171,7 @@ pub async fn harness_custom(
                 &settings.scopes,
             )
             .unwrap(),
+            &settings.scopes,
             None,
         )
         .await

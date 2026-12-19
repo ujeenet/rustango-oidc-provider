@@ -87,6 +87,8 @@ pub enum ClientError {
     Exists(String),
     /// A public client has no secret to replace.
     PublicHasNoSecret,
+    /// The data breaks a rule: a bad id, name, redirect URI or scope.
+    Invalid(crate::types::Problem),
     Store(BoxError),
 }
 
@@ -96,6 +98,7 @@ impl std::fmt::Display for ClientError {
             Self::NotFound(id) => write!(f, "Client {id} not found"),
             Self::Exists(id) => write!(f, "Client {id} already exists"),
             Self::PublicHasNoSecret => f.write_str("A public client has no secret"),
+            Self::Invalid(p) => write!(f, "{p}"),
             Self::Store(e) => write!(f, "store: {e}"),
         }
     }

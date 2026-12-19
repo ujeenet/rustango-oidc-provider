@@ -207,7 +207,9 @@ async fn inactive_client_is_unknown() {
         active: Some(false),
         ..ClientUpdate::default()
     };
-    flow::update_client(&h.a, "report-app", off).await.unwrap();
+    flow::update_client(&h.a, "report-app", off, &settings().scopes)
+        .await
+        .unwrap();
     assert_eq!(h.authorize(&[]).await.error(), "invalid_client");
 }
 
@@ -373,6 +375,88 @@ async fn the_json_answer_needs_a_decision() {
     assert!(h.a.codes().is_empty());
 }
 
+// Client administration
+
+#[tokio::test]
+async fn create_and_update_check_what_code_builds() {
+    let h = harness().await;
+    let scopes = settings().scopes;
+    let good = ClientCreate {
+        client_id: "raw-app".into(),
+        name: "Raw".into(),
+        redirect_uris: vec![REDIRECT.into()],
+        allowed_scopes: vec!["openid".into()],
+        is_public: false,
+    };
+    let bad: [(&str, ClientCreate); 5] = [
+        (
+            "redirect_uris.0",
+            ClientCreate {
+                redirect_uris: vec!["http://evil.example/cb".into()],
+                ..good.clone()
+            },
+        ),
+        (
+            "redirect_uris.0",
+            ClientCreate {
+                redirect_uris: vec!["javascript:alert(1)//".into()],
+                ..good.clone()
+            },
+        ),
+        (
+            "allowed_scopes.1",
+            ClientCreate {
+                allowed_scopes: vec!["openid".into(), "admin".into()],
+                ..good.clone()
+            },
+        ),
+        (
+            "client_id",
+            ClientCreate {
+                client_id: "Raw App".into(),
+                ..good.clone()
+            },
+        ),
+        (
+            "name",
+            ClientCreate {
+                name: " ".into(),
+                ..good.clone()
+            },
+        ),
+    ];
+    for (field, data) in bad {
+        match flow::create_client(&h.a, data, &scopes, None).await {
+            Err(rustango_oidc_provider::ClientError::Invalid(p)) => {
+                assert_eq!(p.loc.join("."), field)
+            }
+            other => panic!("{field}: {other:?}"),
+        }
+    }
+    assert!(h.a.client("raw-app").await.unwrap().is_none());
+    flow::create_client(&h.a, good, &scopes, None)
+        .await
+        .unwrap();
+    let bad_update = ClientUpdate {
+        redirect_uris: Some(vec!["http://evil.example/cb".into()]),
+        ..ClientUpdate::default()
+    };
+    assert!(matches!(
+        flow::update_client(&h.a, "raw-app", bad_update, &scopes).await,
+        Err(rustango_oidc_provider::ClientError::Invalid(_))
+    ));
+    let bad_scope = ClientUpdate {
+        allowed_scopes: Some(vec!["openid".into(), "admin".into()]),
+        ..ClientUpdate::default()
+    };
+    assert!(flow::update_client(&h.a, "raw-app", bad_scope, &scopes)
+        .await
+        .is_err());
+    let c = h.a.client("raw-app").await.unwrap().unwrap();
+    assert_eq!(c.redirect_uris, [REDIRECT]);
+    assert_eq!(c.allowed_scopes, ["openid"]);
+}
+
 // Token
 
 #[tokio::test]
@@ -434,11 +518,13 @@ impl rustango_oidc_provider::Accounts for Overreaching {
         _: &str,
         _: &[String],
     ) -> Result<Option<serde_json::Map<String, Value>>, rustango_oidc_provider::BoxError> {
-        Ok(json!({"sub": "someone-else", "exp": 4_000_000_000_u64, "aud": "other-app",
+        Ok(
+            json!({"sub": "someone-else", "exp": 4_000_000_000_u64, "aud": "other-app",
                   "iss": "https://evil.example", "jti": "fixed", "nonce": "x",
                   "scope": "openid email profile", "name": "kept"})
-        .as_object()
-        .cloned())
+            .as_object()
+            .cloned(),
+        )
     }
 }
 
@@ -668,7 +754,9 @@ async fn a_switched_off_client_cannot_redeem_its_codes() {
         active: Some(false),
         ..ClientUpdate::default()
     };
-    flow::update_client(&h.a, "report-app", off).await.unwrap();
+    flow::update_client(&h.a, "report-app", off, &settings().scopes)
+        .await
+        .unwrap();
     let r = h.token(&code, None, false, &[]).await;
     assert_eq!(
         (r.status, r.error().as_str()),
@@ -774,6 +862,7 @@ async fn code_from_another_client() {
             &settings().scopes,
         )
         .unwrap(),
+        &settings().scopes,
         None,
     )
     .await
@@ -828,7 +917,7 @@ async fn a_code_stops_working_when_its_redirect_is_removed() {
         redirect_uris: Some(vec!["https://app.example.edu/new".into()]),
         ..ClientUpdate::default()
     };
-    flow::update_client(&h.a, "report-app", change)
+    flow::update_client(&h.a, "report-app", change, &settings().scopes)
         .await
         .unwrap();
     assert_eq!(
@@ -997,7 +1086,9 @@ async fn userinfo_refuses_a_token_whose_client_is_off() {
         active: Some(false),
         ..ClientUpdate::default()
     };
-    flow::update_client(&h.a, "report-app", off).await.unwrap();
+    flow::update_client(&h.a, "report-app", off, &settings().scopes)
+        .await
+        .unwrap();
     let r = h.userinfo_on("a.test", &token).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert!(r.headers["www-authenticate"]

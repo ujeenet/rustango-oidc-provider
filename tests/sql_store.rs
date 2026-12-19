@@ -83,6 +83,7 @@ async fn run_flow(a: SqlStore, b: SqlStore) {
                 &scopes,
             )
             .unwrap(),
+            &scopes,
             Some("7".into()),
         )
         .await
@@ -102,6 +103,7 @@ async fn run_flow(a: SqlStore, b: SqlStore) {
             &scopes
         )
         .unwrap(),
+        &scopes,
         None
     )
     .await

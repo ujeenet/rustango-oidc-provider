@@ -91,14 +91,18 @@ pub async fn get_client(store: &dyn Store, client_id: &str) -> Result<Client, Cl
 }
 
 /// Register a client. Returns it, and its secret if it has one (shown once).
+/// `data` gets the checks of [`ClientCreate::parse`] against `supported_scopes`
+/// (normally [`Settings::scopes`]).
 ///
 /// # Errors
-/// [`ClientError::Exists`].
+/// [`ClientError::Invalid`], [`ClientError::Exists`].
 pub async fn create_client(
     store: &dyn Store,
     data: ClientCreate,
+    supported_scopes: &[String],
     actor: Option<String>,
 ) -> Result<(Client, Option<String>), ClientError> {
+    let data = data.check(supported_scopes).map_err(ClientError::Invalid)?;
     let (secret, hash) = if data.is_public {
         (None, None)
     } else {
@@ -125,14 +129,17 @@ pub async fn create_client(
 }
 
 /// Save the fields the admin sent; the ones left out stay as they are.
+/// `data` gets the checks of [`ClientUpdate::parse`] against `supported_scopes`.
 ///
 /// # Errors
-/// [`ClientError::NotFound`].
+/// [`ClientError::Invalid`], [`ClientError::NotFound`].
 pub async fn update_client(
     store: &dyn Store,
     client_id: &str,
     data: ClientUpdate,
+    supported_scopes: &[String],
 ) -> Result<Client, ClientError> {
+    let data = data.check(supported_scopes).map_err(ClientError::Invalid)?;
     let mut client = get_client(store, client_id).await?;
     if let Some(name) = data.name {
         client.name = name;
