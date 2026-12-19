@@ -24,6 +24,14 @@ pub struct SqlStore {
     prefix: String,
 }
 
+/// Only letters, digits and `_`: the prefix goes into SQL as is.
+fn clean_prefix(prefix: &str) -> String {
+    prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect()
+}
+
 fn ts(t: DateTime<Utc>) -> SqlValue {
     SqlValue::I64(t.timestamp())
 }
@@ -148,11 +156,10 @@ impl SqlStore {
     /// The prefix is used in SQL as is: keep it to letters, digits and `_`.
     #[must_use]
     pub fn with_prefix(pool: Pool, prefix: &str) -> Self {
-        let prefix: String = prefix
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        Self { pool, prefix }
+        Self {
+            pool,
+            prefix: clean_prefix(prefix),
+        }
     }
 
     /// The pool the tables are on.
@@ -162,8 +169,10 @@ impl SqlStore {
     }
 
     /// The `CREATE TABLE IF NOT EXISTS` statements, for any backend.
+    /// The prefix keeps only letters, digits and `_`, as in [`Self::with_prefix`].
     #[must_use]
     pub fn ddl(prefix: &str) -> Vec<String> {
+        let prefix = clean_prefix(prefix);
         vec![
             format!(
                 "CREATE TABLE IF NOT EXISTS {prefix}clients (\
@@ -505,5 +514,20 @@ impl Store for SqlStore {
         );
         raw_execute_pool(&sql, vec![text(kid)], &self.pool).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SqlStore;
+
+    #[test]
+    fn ddl_cleans_the_prefix() {
+        for sql in SqlStore::ddl("x; DROP TABLE users; --") {
+            assert!(
+                sql.starts_with("CREATE TABLE IF NOT EXISTS xDROPTABLEusers"),
+                "{sql}"
+            );
+        }
     }
 }
