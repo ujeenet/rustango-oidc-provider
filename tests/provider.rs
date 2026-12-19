@@ -264,6 +264,114 @@ async fn the_form_answer_needs_the_csrf_token_and_can_refuse() {
     assert!(r.location().unwrap().contains("code="));
 }
 
+/// A JSON consent answer with these headers, for user 7.
+async fn consent_json(h: &Harness, body: Value, headers: &[(&str, &str)]) -> Answer {
+    let mut b = axum::http::Request::post("/auth/oidc/authorize")
+        .header("host", "a.test")
+        .header(USER_HEADER, "7");
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    h.send(b.body(axum::body::Body::from(body.to_string())).unwrap())
+        .await
+}
+
+fn approve() -> Value {
+    json!({"client_id": "report-app", "redirect_uri": REDIRECT, "scope": "openid",
+           "state": "s3", "decision": "approve"})
+}
+
+#[tokio::test]
+async fn the_json_answer_needs_application_json() {
+    let h = harness().await;
+    for ct in ["text/plain", "application/vnd.evil+json", ""] {
+        let r = consent_json(
+            &h,
+            approve(),
+            &[("content-type", ct), ("origin", "https://a.test")],
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{ct}");
+    }
+    assert!(h.a.codes().is_empty());
+}
+
+#[tokio::test]
+async fn the_json_answer_needs_a_csrf_proof() {
+    let h = harness().await;
+    let json = ("content-type", "application/json");
+    let refused: [&[(&str, &str)]; 4] = [
+        &[json],
+        &[json, ("origin", "https://evil.example")],
+        &[json, ("origin", "null")],
+        &[
+            json,
+            ("origin", "https://a.test"),
+            ("sec-fetch-site", "cross-site"),
+        ],
+    ];
+    for headers in refused {
+        let r = consent_json(&h, approve(), headers).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{headers:?}");
+    }
+    let wrong = [
+        json,
+        ("x-csrf-token", "other"),
+        ("cookie", "rustango_csrf=t0k3n"),
+    ];
+    assert_eq!(
+        consent_json(&h, approve(), &wrong).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert!(h.a.codes().is_empty());
+    let token = [
+        json,
+        ("x-csrf-token", "t0k3n"),
+        ("cookie", "rustango_csrf=t0k3n"),
+    ];
+    let r = consent_json(&h, approve(), &token).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.json()["code"].is_string());
+    let same_origin = [
+        json,
+        ("origin", "https://a.test"),
+        ("sec-fetch-site", "same-origin"),
+    ];
+    assert_eq!(
+        consent_json(&h, approve(), &same_origin).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn the_json_answer_needs_a_decision() {
+    let h = harness().await;
+    let headers = [
+        ("content-type", "application/json"),
+        ("origin", "https://a.test"),
+    ];
+    for decision in [None, Some(json!("yes")), Some(json!(true))] {
+        let mut body = approve();
+        match decision {
+            Some(d) => body["decision"] = d,
+            None => {
+                body.as_object_mut().unwrap().remove("decision");
+            }
+        }
+        let r = consent_json(&h, body, &headers).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+        assert_eq!(r.error(), "invalid_request");
+    }
+    let mut deny = approve();
+    deny["decision"] = json!("deny");
+    let r = consent_json(&h, deny, &headers).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.error(), "access_denied");
+    let target = r.json()["redirect_uri"].as_str().unwrap().to_owned();
+    assert!(target.contains("error=access_denied") && target.contains("state=s3"));
+    assert!(h.a.codes().is_empty());
+}
+
 // Token
 
 #[tokio::test]

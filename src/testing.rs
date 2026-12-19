@@ -275,7 +275,8 @@ impl Harness {
         self.send(b.body(Body::from(body)).unwrap()).await
     }
 
-    /// The consent answer for user 7, with the defaults overridden; `None` drops a field.
+    /// The consent answer (approve) for user 7, with the defaults
+    /// overridden; `None` drops a field.
     pub async fn authorize_on(&self, host: &str, overrides: &[(&str, Option<&str>)]) -> Answer {
         let mut body = json!({
             "client_id": "report-app",
@@ -284,6 +285,7 @@ impl Harness {
             "scope": "openid email",
             "state": "s1",
             "nonce": "n1",
+            "decision": "approve",
         });
         for (k, v) in overrides {
             match v {
@@ -293,7 +295,31 @@ impl Harness {
                 }
             }
         }
-        self.post_json(host, "/auth/oidc/authorize", Some("7"), body)
+        self.post_consent(host, Some("7"), body, &[]).await
+    }
+
+    /// A JSON consent answer from the issuer's own page (its `Origin`).
+    pub async fn post_consent(
+        &self,
+        host: &str,
+        user: Option<&str>,
+        body: Value,
+        headers: &[(&str, &str)],
+    ) -> Answer {
+        let origin = format!("https://{host}");
+        let mut b = Request::builder()
+            .method(Method::POST)
+            .uri("/auth/oidc/authorize")
+            .header(header::HOST, host)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, origin);
+        if let Some(u) = user {
+            b = b.header(USER_HEADER, u);
+        }
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        self.send(b.body(Body::from(body.to_string())).unwrap())
             .await
     }
 

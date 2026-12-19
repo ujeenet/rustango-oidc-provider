@@ -355,6 +355,31 @@ fn same(a: &str, b: &str) -> bool {
             == 0
 }
 
+fn origin_of(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .filter(|o| o != "null")
+}
+
+/// A JSON answer must come from the provider's own page: an `X-CSRF-Token`
+/// header equal to rustango's CSRF cookie, or a same-origin browser request.
+fn json_csrf_ok(headers: &HeaderMap, issuer: &str) -> bool {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let token = text("x-csrf-token");
+    let expected = cookie(headers, rustango::forms::csrf::CSRF_COOKIE);
+    if let (Some(t), Some(c)) = (token, expected.as_deref()) {
+        if !c.is_empty() && same(t, c) {
+            return true;
+        }
+    }
+    let Some(origin) = text("origin").and_then(origin_of) else {
+        return false;
+    };
+    let same_site = text("sec-fetch-site").is_none_or(|s| s == "same-origin");
+    same_site && origin_of(issuer).is_some_and(|o| o == origin)
+}
+
 /// Issue a code for the signed-in user, once the request checks out.
 async fn post_authorize(State(p): State<Provider>, req: Request) -> Response {
     let (mut parts, body) = req.into_parts();
@@ -380,17 +405,40 @@ async fn post_authorize(State(p): State<Provider>, req: Request) -> Response {
             StatusCode::BAD_REQUEST,
         );
     };
-    if content_type(&parts.headers) == "application/x-www-form-urlencoded" {
-        return consent_form(&p, &tenant, &parts, &bytes, &subject).await;
+    match content_type(&parts.headers).as_str() {
+        "application/x-www-form-urlencoded" => {
+            return consent_form(&p, &tenant, &parts, &bytes, &subject).await
+        }
+        "application/json" => {}
+        _ => {
+            return oauth_error(
+                ErrorCode::InvalidRequest,
+                "Send a form or application/json",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            )
+        }
+    }
+    if !json_csrf_ok(&parts.headers, &tenant.issuer) {
+        return plain(StatusCode::FORBIDDEN, "CSRF check failed");
     }
     // A page that signs in by itself sends the checked fields as JSON.
-    let fields = match serde_json::from_slice::<Value>(&bytes) {
+    let mut fields = match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(m)) => m,
-        Ok(Value::Null) | Err(_) => Map::new(),
-        Ok(_) => {
+        _ => {
             return oauth_error(
                 ErrorCode::InvalidRequest,
                 "Input should be a valid dictionary or object",
+                StatusCode::BAD_REQUEST,
+            )
+        }
+    };
+    let approved = match fields.remove("decision") {
+        Some(Value::String(d)) if d == "approve" => true,
+        Some(Value::String(d)) if d == "deny" => false,
+        _ => {
+            return oauth_error(
+                ErrorCode::InvalidRequest,
+                "decision must be approve or deny",
                 StatusCode::BAD_REQUEST,
             )
         }
@@ -406,6 +454,24 @@ async fn post_authorize(State(p): State<Provider>, req: Request) -> Response {
         }
     };
     let store = tenant.store.as_ref();
+    if !approved {
+        match flow::check_client_and_redirect(store, &params).await {
+            Ok(_) => {}
+            Err(Failure::Refused(e)) => {
+                return oauth_error(e.code, &e.description, StatusCode::BAD_REQUEST)
+            }
+            Err(Failure::Internal(e)) => return server_error(&e),
+        }
+        let e = ErrorCode::AccessDenied.as_str();
+        let target = with_query(
+            &params.redirect_uri,
+            &[("error", Some(e)), ("state", params.state.as_deref())],
+        );
+        return no_store(
+            Json(json!({"error": e, "state": params.state, "redirect_uri": target}))
+                .into_response(),
+        );
+    }
     let client = match flow::check_authorize(store, &params).await {
         Ok(c) => c,
         Err(Failure::Refused(e)) => {

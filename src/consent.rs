@@ -16,7 +16,8 @@ pub struct ConsentContext<'a> {
     pub params: &'a AuthorizeParams,
     /// Where the page posts the answer.
     pub action: &'a str,
-    /// The token a form post must carry in `_csrf` (rustango's double-submit cookie).
+    /// The token a form post carries in `_csrf`, or a JSON post in the
+    /// `X-CSRF-Token` header (rustango's double-submit cookie).
     pub csrf_token: &'a str,
     /// The error code a refusal sends back (`access_denied`).
     pub denied_error: &'static str,
@@ -26,10 +27,16 @@ pub struct ConsentContext<'a> {
 
 /// Renders the consent page.
 ///
-/// A page answers with `POST {action}`: either a form (the checked fields,
-/// `_csrf`, and `decision=approve` or `deny`), answered with a redirect, or
-/// a JSON body of the checked fields from a page that signs in on its own,
-/// answered with `{code, state, redirect_uri}`.
+/// A page answers with `POST {action}` in one of two ways:
+/// - a form (`application/x-www-form-urlencoded`): the checked fields,
+///   `_csrf`, and `decision=approve` or `deny`. Answered with a redirect.
+/// - JSON (`application/json`), from a page that signs in on its own: the
+///   checked fields and `"decision": "approve"` or `"deny"`. It must send
+///   `X-CSRF-Token: {csrf_token}`, or come from the issuer's own origin
+///   (the browser's `Origin` header). Answered with
+///   `{code, state, redirect_uri}`, or `{error, state, redirect_uri}`.
+///
+/// Any other content type gets `415`.
 pub trait ConsentPage: Send + Sync {
     fn render(&self, ctx: &ConsentContext<'_>) -> Response;
 }
