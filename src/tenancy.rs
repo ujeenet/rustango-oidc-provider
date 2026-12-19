@@ -56,7 +56,10 @@ impl RustangoTenants {
     /// use the tenant's `host_pattern`. Needed for tenants found by a
     /// wildcard host, a port or a path prefix.
     #[must_use]
-    pub fn issuer(mut self, issuer_of: impl Fn(&Org) -> Option<String> + Send + Sync + 'static) -> Self {
+    pub fn issuer(
+        mut self,
+        issuer_of: impl Fn(&Org) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
         self.issuer_of = Some(Arc::new(issuer_of));
         self
     }
