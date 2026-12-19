@@ -212,7 +212,7 @@ async fn discovery(State(p): State<Provider>, req: Request) -> Response {
     let at = |tail: &str| format!("{}{}", tenant.issuer, s.path(tail));
     let mut claims = vec!["sub".to_owned(), "iss".to_owned(), "aud".to_owned()];
     claims.extend(s.claims_for(&s.scopes));
-    Json(json!({
+    let mut resp = Json(json!({
         "issuer": tenant.issuer,
         "authorization_endpoint": at("/authorize"),
         "token_endpoint": at("/token"),
@@ -232,7 +232,12 @@ async fn discovery(State(p): State<Provider>, req: Request) -> Response {
             "none",
         ],
     }))
-    .into_response()
+    .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
+    resp
 }
 
 async fn jwks(State(p): State<Provider>, req: Request) -> Response {

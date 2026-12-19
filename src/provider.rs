@@ -20,7 +20,8 @@ pub struct Tenant {
     /// A stable id: names the tenant in sealed keys and throttle buckets.
     pub id: String,
     /// The issuer URL, such as `https://acme.example.com`. Tokens carry it
-    /// as `iss`, and are only accepted back on the same issuer.
+    /// as `iss`, and are only accepted back on the same issuer. Fixed per
+    /// tenant: never build it from the request's `Host` or other headers.
     pub issuer: String,
     /// This tenant's storage.
     pub store: Arc<dyn Store>,

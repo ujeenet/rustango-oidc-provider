@@ -19,10 +19,11 @@ type Overrides<'a> = &'a [(&'a str, Option<&'a str>)];
 #[tokio::test]
 async fn discovery_lists_only_what_is_supported() {
     let h = harness().await;
-    let d = h
+    let r = h
         .get("a.test", "/auth/oidc/.well-known/openid-configuration", &[])
-        .await
-        .json();
+        .await;
+    assert_eq!(r.headers["cache-control"], "public, max-age=300");
+    let d = r.json();
     assert_eq!(d["issuer"], "https://a.test");
     assert_eq!(d["response_types_supported"], json!(["code"]));
     assert_eq!(d["code_challenge_methods_supported"], json!(["S256"]));
