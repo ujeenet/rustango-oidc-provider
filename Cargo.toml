@@ -8,11 +8,14 @@ description = "A multi-tenant OpenID Connect provider (authorization code + PKCE
 readme = "README.md"
 keywords = ["oidc", "openid", "oauth2", "rustango", "axum"]
 categories = ["authentication", "web-programming::http-server"]
-# Not on crates.io yet: rustango comes from git.
-publish = false
+repository = "https://github.com/ujeenet/rustango-oidc-provider"
 
 # Its own workspace, so a parent directory's workspace never claims it.
 [workspace]
+
+[package.metadata.docs.rs]
+# rustango needs one database backend to build.
+features = ["sqlite"]
 
 [features]
 default = []
@@ -22,7 +25,7 @@ mysql = ["rustango/mysql"]
 sqlite = ["rustango/sqlite"]
 
 [dependencies]
-rustango = { git = "https://github.com/ujeenet/rustango", tag = "v0.97.0", default-features = false, features = ["tenancy", "admin", "jwt-asym", "casts", "csrf"] }
+rustango = { version = "0.97.0", default-features = false, features = ["tenancy", "admin", "jwt-asym", "casts", "csrf"] }
 axum = { version = "0.8", default-features = false, features = ["tokio", "json", "form", "query"] }
 async-trait = "0.1"
 base64 = "0.22"
@@ -40,7 +43,7 @@ url = "2"
 tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
-rustango = { git = "https://github.com/ujeenet/rustango", tag = "v0.97.0", default-features = false, features = ["sqlite"] }
+rustango = { version = "0.97.0", default-features = false, features = ["sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 # RSA key generation is slow without optimisation.
