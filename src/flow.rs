@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{ClientError, ErrorCode, Failure, OidcError};
 use crate::settings::Settings;
-use crate::store::{Client, Code, NewCode, Store};
+use crate::store::{Client, Code, Grant, NewCode, Store};
 use crate::types::{
     AuthorizeParams, ClientCreate, ClientUpdate, TokenParams, GRANT_AUTHORIZATION_CODE, OPENID,
     RESPONSE_TYPE_CODE, S256,
@@ -51,6 +51,13 @@ fn new_secret() -> (String, String) {
     let secret = URL_SAFE_NO_PAD.encode(bytes);
     let hash = sha256_hex(&secret);
     (secret, hash)
+}
+
+/// A token's `jti`.
+fn new_token_id() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 fn new_code() -> String {
@@ -370,21 +377,28 @@ pub struct Redeemed {
     pub scopes: Vec<String>,
     pub nonce: Option<String>,
     pub code_hash: String,
+    /// The `jti` of the token to issue, already stored as a grant.
+    pub token_id: String,
+    /// When that token expires.
+    pub expires_at: chrono::DateTime<Utc>,
 }
 
 /// Exchange a code once. Every check runs before the code is spent. A
-/// code presented again revokes the token it was exchanged for.
+/// code presented again revokes the token it was exchanged for. The
+/// token's grant is stored before the code is spent, so a replay at any
+/// moment after the spend finds it.
 ///
 /// # Errors
 /// The OAuth refusal, or the store's.
 pub async fn redeem_code(
     store: &dyn Store,
+    settings: &Settings,
     params: &TokenParams,
     client_secret: Option<&str>,
 ) -> Result<Redeemed, Failure> {
     check_grant_type(params)?;
     let client = authenticate(store, params.client_id.as_deref(), client_secret).await?;
-    redeem_for(store, client, params).await
+    redeem_for(store, settings, client, params).await
 }
 
 /// Refuse any grant type but `authorization_code`.
@@ -408,6 +422,7 @@ pub fn check_grant_type(params: &TokenParams) -> Result<(), OidcError> {
 /// The OAuth refusal, or the store's.
 pub async fn redeem_for(
     store: &dyn Store,
+    settings: &Settings,
     client: Client,
     params: &TokenParams,
 ) -> Result<Redeemed, Failure> {
@@ -443,8 +458,31 @@ pub async fn redeem_for(
         return Err(invalid());
     }
     check_pkce(&code, params.code_verifier.as_deref())?;
+    // The grant goes in first: a replay that sees the code spent then
+    // always finds a grant to revoke.
+    store.purge_grants(now).await?;
+    let grant = Grant {
+        token_id: new_token_id(),
+        code_hash: code_hash.clone(),
+        client_id: client.client_id.clone(),
+        subject: code.subject.clone(),
+        expires_at: now + chrono_of(settings.token_lifetime),
+        revoked: false,
+    };
+    if let Err(e) = store.insert_grant(&grant).await {
+        // A store that keeps one grant per code: another request with
+        // this code got there first. The code is used twice.
+        if store.revoke_grant(&code_hash, &client.client_id).await? {
+            tracing::warn!(client_id = %client.client_id, "an authorization code was used twice; its token is revoked");
+            return Err(invalid());
+        }
+        return Err(e.into());
+    }
     // Spend it in one statement, so two requests racing with the same code can't both win.
     if !store.spend_code(&code_hash, now).await? {
+        // The code is used twice: nothing it bought may work.
+        store.revoke_grant(&code_hash, &client.client_id).await?;
+        tracing::warn!(client_id = %client.client_id, "an authorization code was used twice; its token is revoked");
         return Err(invalid());
     }
     Ok(Redeemed {
@@ -453,6 +491,8 @@ pub async fn redeem_for(
         scopes,
         nonce: code.nonce,
         code_hash,
+        token_id: grant.token_id,
+        expires_at: grant.expires_at,
     })
 }
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use common::*;
 use rustango::auth::jwt::{decode_with_key, PublicKey, Validation};
-use rustango_oidc_provider::{flow, ClientCreate, ClientUpdate, Store as _};
+use rustango_oidc_provider::{flow, BoxError, ClientCreate, ClientUpdate, Store as _};
 use serde_json::{json, Value};
 
 /// Fields to change in a request; `None` drops one.
@@ -776,12 +776,112 @@ async fn only_one_of_two_racing_requests_wins() {
             .unwrap(),
     )
     .unwrap();
-    match flow::redeem_code(&racing, &params, Some(&h.secret)).await {
+    match flow::redeem_code(&racing, &settings(), &params, Some(&h.secret)).await {
         Err(rustango_oidc_provider::Failure::Refused(e)) => {
             assert_eq!(e.code.as_str(), "invalid_grant")
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// A store where the code is replayed right after this request spends it.
+struct ReplayAfterSpend {
+    inner: rustango_oidc_provider::MemoryStore,
+    params: rustango_oidc_provider::TokenParams,
+    secret: String,
+}
+
+#[async_trait::async_trait]
+impl rustango_oidc_provider::Store for ReplayAfterSpend {
+    async fn clients(&self) -> Result<Vec<rustango_oidc_provider::Client>, BoxError> {
+        self.inner.clients().await
+    }
+    async fn client(&self, id: &str) -> Result<Option<rustango_oidc_provider::Client>, BoxError> {
+        self.inner.client(id).await
+    }
+    async fn insert_client(&self, c: &rustango_oidc_provider::Client) -> Result<bool, BoxError> {
+        self.inner.insert_client(c).await
+    }
+    async fn update_client(&self, c: &rustango_oidc_provider::Client) -> Result<bool, BoxError> {
+        self.inner.update_client(c).await
+    }
+    async fn delete_client(&self, id: &str) -> Result<bool, BoxError> {
+        self.inner.delete_client(id).await
+    }
+    async fn insert_code(&self, c: &rustango_oidc_provider::NewCode) -> Result<(), BoxError> {
+        self.inner.insert_code(c).await
+    }
+    async fn code(
+        &self,
+        h: &str,
+        id: &str,
+    ) -> Result<Option<rustango_oidc_provider::Code>, BoxError> {
+        self.inner.code(h, id).await
+    }
+    async fn spend_code(
+        &self,
+        h: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, BoxError> {
+        let spent = self.inner.spend_code(h, at).await?;
+        let replay =
+            flow::redeem_code(&self.inner, &settings(), &self.params, Some(&self.secret)).await;
+        assert!(replay.is_err());
+        Ok(spent)
+    }
+    async fn purge_codes(&self, now: chrono::DateTime<chrono::Utc>) -> Result<(), BoxError> {
+        self.inner.purge_codes(now).await
+    }
+    async fn insert_grant(&self, g: &rustango_oidc_provider::Grant) -> Result<(), BoxError> {
+        self.inner.insert_grant(g).await
+    }
+    async fn revoke_grant(&self, h: &str, id: &str) -> Result<bool, BoxError> {
+        self.inner.revoke_grant(h, id).await
+    }
+    async fn grant(&self, t: &str) -> Result<Option<rustango_oidc_provider::Grant>, BoxError> {
+        self.inner.grant(t).await
+    }
+    async fn purge_grants(&self, now: chrono::DateTime<chrono::Utc>) -> Result<(), BoxError> {
+        self.inner.purge_grants(now).await
+    }
+    async fn keys(&self) -> Result<Vec<rustango_oidc_provider::SigningKey>, BoxError> {
+        self.inner.keys().await
+    }
+    async fn insert_key(&self, k: &rustango_oidc_provider::SigningKey) -> Result<(), BoxError> {
+        self.inner.insert_key(k).await
+    }
+    async fn retire_keys_except(
+        &self,
+        kid: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), BoxError> {
+        self.inner.retire_keys_except(kid, at).await
+    }
+    async fn delete_key(&self, kid: &str) -> Result<(), BoxError> {
+        self.inner.delete_key(kid).await
+    }
+}
+
+#[tokio::test]
+async fn a_replay_during_the_exchange_still_revokes_the_token() {
+    let h = harness().await;
+    let code = h.code(&[]).await;
+    let params = rustango_oidc_provider::TokenParams::from_fields(
+        json!({"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT, "client_id": "report-app"})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    let store = ReplayAfterSpend {
+        inner: h.a.clone(),
+        params: params.clone(),
+        secret: h.secret.clone(),
+    };
+    let redeemed = flow::redeem_code(&store, &settings(), &params, Some(&h.secret))
+        .await
+        .unwrap();
+    let grant = h.a.grant(&redeemed.token_id).await.unwrap().unwrap();
+    assert!(grant.revoked);
 }
 
 #[tokio::test]

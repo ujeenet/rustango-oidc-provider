@@ -7,9 +7,8 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, get_service, post};
 use axum::{Json, Router};
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use rand::RngCore as _;
 use rustango::auth::jwt::{Claims, Validation};
 use rustango::auth::login_throttle::{ClientIp, LoginRefused, LoginScope};
 use serde_json::{json, Map, Value};
@@ -657,12 +656,6 @@ fn throttled(r: LoginRefused) -> Response {
     resp
 }
 
-fn new_token_id() -> String {
-    let mut bytes = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
 /// Exchange a code for an id_token. Each code works once.
 async fn token(State(p): State<Provider>, req: Request) -> Response {
     let (mut parts, body) = req.into_parts();
@@ -752,7 +745,7 @@ async fn issue_tokens(
 ) -> Result<Value, Failure> {
     let store = tenant.store.as_ref();
     let s = &p.0.settings;
-    let redeemed = flow::redeem_for(store, client, &r.params).await?;
+    let redeemed = flow::redeem_for(store, s, client, &r.params).await?;
     let gone = || {
         Failure::from(OidcError::new(
             ErrorCode::InvalidGrant,
@@ -768,7 +761,6 @@ async fn issue_tokens(
         crate::keys::signing_key(store, p.0.sealer.as_ref(), &tenant.id, &s.key_policy()).await?;
     let now = chrono::Utc::now();
     let lifetime = s.token_lifetime.as_secs();
-    let token_id = new_token_id();
     let mut claims = Claims::empty();
     // The user's claims first, so the provider's own always win.
     for (k, v) in user {
@@ -779,11 +771,9 @@ async fn issue_tokens(
     claims.set("iss", &tenant.issuer);
     claims.set("aud", &redeemed.client.client_id);
     claims.set("iat", now.timestamp());
-    claims.set(
-        "exp",
-        now.timestamp() + i64::try_from(lifetime).unwrap_or(i64::MAX),
-    );
-    claims.set("jti", &token_id);
+    // The token lives as long as its grant.
+    claims.set("exp", redeemed.expires_at.timestamp());
+    claims.set("jti", &redeemed.token_id);
     // Kept so /userinfo shows no more than the token allowed.
     claims.set("scope", redeemed.scopes.join(" "));
     claims.set("sub", &redeemed.subject);
@@ -792,17 +782,6 @@ async fn issue_tokens(
     }
     let id_token = rustango::auth::jwt::encode_with_key(&claims, &key)
         .map_err(|e| Failure::Internal(e.to_string().into()))?;
-    store.purge_grants(now).await?;
-    store
-        .insert_grant(&crate::store::Grant {
-            token_id,
-            code_hash: redeemed.code_hash.clone(),
-            client_id: redeemed.client.client_id.clone(),
-            subject: redeemed.subject.clone(),
-            expires_at: now + flow::chrono_of(s.token_lifetime),
-            revoked: false,
-        })
-        .await?;
     Ok(json!({
         "id_token": id_token,
         // The id_token doubles as the bearer token for /userinfo, and opens nothing else.
