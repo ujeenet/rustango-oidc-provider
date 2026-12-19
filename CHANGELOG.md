@@ -10,6 +10,8 @@
   kept published until its tokens expire.
 - Reusing a code revokes its token. Failed `/token` calls are throttled.
 - Built on rustango 0.97.0, from crates.io.
+- Documentation: a plain-language README, a step-by-step guide, a security
+  page and a glossary of every term, under `docs/`.
 
 ### Security hardening
 
@@ -67,3 +69,5 @@
   there are no separate access tokens or refresh tokens yet.
 - `prompt=none`, `prompt=login`, `max_age` and `auth_time` are not
   supported.
+- The consent page's CSRF token is rustango's double-submit cookie, not
+  bound to the signed-in session.
