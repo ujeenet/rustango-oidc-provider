@@ -8,11 +8,12 @@ What you get:
 
 - Discovery (`/.well-known/openid-configuration`) and a JWKS (`/.well-known/jwks.json`).
 - `GET /authorize` (the consent page) and `POST /authorize` (the user's answer).
-- `POST /token`, giving an `id_token` (and the same token as `access_token`).
+- `POST /token`, giving an `id_token`. The `access_token` is that same
+  `id_token`: a signed JWT, good for `/userinfo` and nothing else.
 - `GET`/`POST /userinfo`, showing only the claims the granted scopes allow.
 - Helpers for a client admin API: create, update, rotate a secret, delete.
 
-Status: 0.1, not on crates.io. It depends on rustango from git (tag `v0.97.0`).
+Status: 0.1, built on rustango 0.97.
 
 ## Setup
 
@@ -43,7 +44,9 @@ impl Accounts for MyAccounts {
 }
 
 let provider = Provider::builder(
-    RustangoTenants::new(|pool| Arc::new(SqlStore::new(pool.clone()))),
+    RustangoTenants::new(|pool| Arc::new(SqlStore::new(pool.clone())))
+        // Each tenant's issuer; `None` uses its fixed `host_pattern`.
+        .issuer(|org| Some(format!("https://{}.example.com", org.slug))),
     MyAccounts,
 )
 .build();
@@ -77,6 +80,12 @@ token lifetimes, key algorithm (RS256 or ES256) and key age.
 
 `TokenThrottle` picks the throttle for failed `/token` calls: rustango's
 shared login throttle (default), your own `LoginThrottle`, or none.
+Behind a reverse proxy, mount rustango's `RealIpLayer` with your trusted
+proxies. Without it every caller has the proxy's address, so they all
+share one per-address limit.
+
+For your own tests, turn on the `testing` feature in `[dev-dependencies]`
+only. Its helpers trust a test header for the signed-in user.
 
 ## Security rules
 
@@ -92,21 +101,36 @@ shared login throttle (default), your own `LoginThrottle`, or none.
 - Reusing a code revokes the token it already bought; `/userinfo` then
   refuses that token.
 - `state` and `nonce` are passed through; `nonce` goes into the `id_token`.
-- Failed `/token` calls (bad client or bad code) are throttled per
-  address and per tenant, with `429` and `Retry-After`. Clients are never
-  locked out, so nobody can lock out someone else's client.
-- Token answers carry `Cache-Control: no-store`. The consent page sends
-  `X-Frame-Options: DENY`.
-- The default consent form checks rustango's double-submit CSRF token.
+- `/token` checks the client first, then the throttle (`429` and
+  `Retry-After`). A failed client login counts only against the caller's
+  address. Bad codes count against the client, and only someone with its
+  secret can send those; a public client's count per address as well. So
+  nobody can lock out someone else's client.
+- Token and `/userinfo` answers carry `Cache-Control: no-store`. Every
+  `GET /authorize` answer, a custom consent page's too, sends
+  `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`.
+- The consent answer is a form, checked with rustango's double-submit
+  CSRF token, or `application/json` with an `X-CSRF-Token` header that
+  matches that cookie or a same-origin `Origin`. Both need
+  `decision=approve` (or `deny`). Other content types get `415`.
+- `iss`, `aud`, `exp`, `iat`, `nbf`, `jti`, `scope`, `sub`, `nonce`,
+  `azp`, `auth_time` and `at_hash` are always the provider's. A user's
+  claims can't replace them, and `Settings::scope_claims` can't unlock them.
+- `flow::create_client` and `flow::update_client` run the same checks as
+  the JSON parsers: client id, name, redirect URIs and scopes.
+- `prompt` other than `consent`, and `max_age`, are refused with
+  `invalid_request` (not supported).
 
 ## Multi-tenant model
 
 Each tenant is its own issuer, with its own clients, codes, grants and
 signing keys, all in its own store.
 
-- `RustangoTenants` resolves the tenant as rustango's `TenantScope` does
-  and uses its registered host (and path prefix) for the issuer, so the
-  issuer does not change with the host a request came in on.
+- `RustangoTenants` resolves the tenant as rustango's `TenantScope` does.
+  The issuer never comes from the request: it is what
+  `RustangoTenants::issuer` returns for the tenant, else the tenant's
+  fixed `host_pattern` (and path prefix). A tenant with neither gets a
+  `500` and an error in the log.
 - A code from tenant A is unknown to tenant B. A token from A fails at B:
   its key is not in B's JWKS and its issuer is not B's.
 - Each tenant gets its first signing key when one is first needed.
