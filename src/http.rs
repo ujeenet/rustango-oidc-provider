@@ -282,19 +282,33 @@ fn refusal_redirect(params: &AuthorizeParams, e: &OidcError) -> Response {
 }
 
 /// Show the consent page, for a registered client and redirect only.
+/// No answer here may be framed, whichever page rendered it.
 async fn get_authorize(State(p): State<Provider>, req: Request) -> Response {
+    let mut resp = authorize_page(&p, req).await;
+    let h = resp.headers_mut();
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // Added beside any policy the page sets; browsers apply both.
+    h.append(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    resp
+}
+
+async fn authorize_page(p: &Provider, req: Request) -> Response {
     let (mut parts, _) = req.into_parts();
-    let tenant = match tenant_of(&p, &mut parts).await {
+    let tenant = match tenant_of(p, &mut parts).await {
         Ok(t) => t,
         Err(resp) => return resp,
     };
     let query = parts.uri.query().unwrap_or("").as_bytes().to_vec();
-    let params = match single_values(form_pairs(&query)) {
+    let fields = match single_values(form_pairs(&query)) {
         Err(e) => return plain(StatusCode::BAD_REQUEST, &e.description),
-        Ok(fields) => match AuthorizeParams::from_fields(&fields) {
-            Ok(params) => params,
-            Err(problem) => return plain(StatusCode::BAD_REQUEST, &problem.line()),
-        },
+        Ok(fields) => fields,
+    };
+    let params = match AuthorizeParams::from_fields(&fields) {
+        Ok(params) => params,
+        Err(problem) => return plain(StatusCode::BAD_REQUEST, &problem.line()),
     };
     let store = tenant.store.as_ref();
     // Never redirect to a URI we haven't matched: show the error here instead.
@@ -304,6 +318,9 @@ async fn get_authorize(State(p): State<Provider>, req: Request) -> Response {
         Err(Failure::Internal(e)) => return server_error(&e),
     }
     // The redirect is registered, so the client hears about other problems there.
+    if let Err(e) = flow::check_unsupported(&fields) {
+        return refusal_redirect(&params, &e);
+    }
     let client = match flow::check_authorize(store, &params).await {
         Ok(c) => c,
         Err(Failure::Refused(e)) => return refusal_redirect(&params, &e),
@@ -833,7 +850,7 @@ async fn userinfo(State(p): State<Provider>, req: Request<Body>) -> Response {
         return resp;
     }
     match userinfo_claims(&p, &tenant, token).await {
-        Ok(Ok(claims)) => Json(Value::Object(claims)).into_response(),
+        Ok(Ok(claims)) => no_store(Json(Value::Object(claims)).into_response()),
         Ok(Err(why)) => bearer_refusal(why),
         Err(e) => server_error(&e),
     }

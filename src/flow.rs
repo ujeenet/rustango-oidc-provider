@@ -250,6 +250,30 @@ pub async fn check_client_and_redirect(
     Ok(client)
 }
 
+/// Refuse what the provider does not do: `prompt` other than `consent`,
+/// and `max_age`.
+///
+/// # Errors
+/// `invalid_request`.
+pub fn check_unsupported(
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), OidcError> {
+    let text = |k: &str| fields.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    if text("prompt").split_whitespace().any(|p| p != "consent") {
+        return Err(OidcError::new(
+            ErrorCode::InvalidRequest,
+            "prompt is not supported, except prompt=consent",
+        ));
+    }
+    if fields.contains_key("max_age") {
+        return Err(OidcError::new(
+            ErrorCode::InvalidRequest,
+            "max_age is not supported",
+        ));
+    }
+    Ok(())
+}
+
 /// Everything /authorize must hold before it hands out a code.
 ///
 /// # Errors

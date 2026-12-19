@@ -78,6 +78,76 @@ async fn consent_page_for_a_registered_client() {
     assert_eq!(r.headers["cache-control"], "no-store");
 }
 
+/// A consent page that sets none of the safety headers itself.
+struct BarePage;
+
+impl rustango_oidc_provider::ConsentPage for BarePage {
+    fn render(&self, _: &rustango_oidc_provider::ConsentContext<'_>) -> axum::response::Response {
+        axum::response::IntoResponse::into_response("<p>bare</p>")
+    }
+}
+
+#[tokio::test]
+async fn no_authorize_page_can_be_framed() {
+    let q = form(&[
+        ("client_id", "report-app"),
+        ("redirect_uri", REDIRECT),
+        ("scope", "openid"),
+    ]);
+    let default = harness().await;
+    let custom = harness_custom(
+        settings(),
+        rustango_oidc_provider::TokenThrottle::Off,
+        |b| b.consent_page(BarePage),
+    )
+    .await;
+    for h in [&default, &custom] {
+        let r = h
+            .get("a.test", &format!("/auth/oidc/authorize?{q}"), &[])
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.headers["x-frame-options"], "DENY");
+        assert_eq!(
+            r.headers["content-security-policy"],
+            "frame-ancestors 'none'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn prompt_and_max_age_are_refused() {
+    let h = harness().await;
+    for extra in [
+        ("prompt", "none"),
+        ("prompt", "login"),
+        ("prompt", "consent login"),
+        ("max_age", "0"),
+    ] {
+        let q = form(&[
+            ("client_id", "report-app"),
+            ("redirect_uri", REDIRECT),
+            ("scope", "openid"),
+            extra,
+        ]);
+        let r = h
+            .get("a.test", &format!("/auth/oidc/authorize?{q}"), &[])
+            .await;
+        assert_eq!(r.status, StatusCode::FOUND, "{extra:?}");
+        let loc = r.location().unwrap();
+        assert!(loc.contains("error=invalid_request"), "{loc}");
+    }
+    let q = form(&[
+        ("client_id", "report-app"),
+        ("redirect_uri", REDIRECT),
+        ("scope", "openid"),
+        ("prompt", "consent"),
+    ]);
+    let r = h
+        .get("a.test", &format!("/auth/oidc/authorize?{q}"), &[])
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn unknown_client_or_redirect_gets_no_page_and_no_redirect() {
     let h = harness().await;
@@ -1170,6 +1240,7 @@ async fn userinfo_shows_only_the_granted_claims() {
         .userinfo_on("a.test", &h.id_token("openid email").await)
         .await;
     assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.headers["cache-control"], "no-store");
     assert_eq!(
         r.json(),
         json!({"sub": "7", "email": "testuser@example.com"})
