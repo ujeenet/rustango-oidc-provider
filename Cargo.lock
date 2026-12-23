@@ -1655,9 +1655,9 @@ dependencies = [
 
 [[package]]
 name = "rustango"
-version = "0.97.0"
+version = "0.98.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6129a3d8bd6e6ca1279fe59dd62ce76e258a4400a37c7bc43b94401fc3ffe55"
+checksum = "144a37acbd46707edbe6f712518a1563f814bb21cb6add528ab5d886e3c12826"
 dependencies = [
  "argon2",
  "async-stream",
@@ -1715,9 +1715,9 @@ dependencies = [
 
 [[package]]
 name = "rustango-macros"
-version = "0.97.0"
+version = "0.98.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "687312f04fcac19394d96f12a9a65f3b15e8ca6b74248a7e548037a1427a0228"
+checksum = "bd2197fea8cc9b09e01d1ac33957708ae01927c96e0dae40437bfb1ff87f6053"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1728,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "rustango-oidc-provider"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",

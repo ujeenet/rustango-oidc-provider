@@ -1,6 +1,6 @@
 [package]
 name = "rustango-oidc-provider"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -28,7 +28,7 @@ sqlite = ["rustango/sqlite"]
 testing = []
 
 [dependencies]
-rustango = { version = "0.97.0", default-features = false, features = ["tenancy", "admin", "jwt-asym", "casts", "csrf"] }
+rustango = { version = "0.98.0", default-features = false, features = ["tenancy", "admin", "jwt-asym", "casts", "csrf"] }
 axum = { version = "0.8", default-features = false, features = ["tokio", "json", "form", "query"] }
 async-trait = "0.1"
 base64 = "0.22"
@@ -48,7 +48,7 @@ tower = { version = "0.5", features = ["util"] }
 [dev-dependencies]
 # The crate's own tests use its `testing` helpers.
 rustango-oidc-provider = { path = ".", features = ["testing"] }
-rustango = { version = "0.97.0", default-features = false, features = ["sqlite", "testkit"] }
+rustango = { version = "0.98.0", default-features = false, features = ["sqlite", "testkit"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 # RSA key generation is slow without optimisation.
