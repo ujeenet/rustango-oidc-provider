@@ -164,7 +164,7 @@ found by a path prefix (`example.com/acme`). `prompt=none`, `prompt=login`,
 `query` are refused with an error. The access token is the id_token, and its
 only use is `/userinfo`.
 
-Status: 0.1, built on rustango 0.98.
+Status: 0.1, built on rustango 0.99.
 
 ## Quick start
 
